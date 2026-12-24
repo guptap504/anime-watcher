@@ -1,7 +1,4 @@
 .DS_Store
-.worktrees/
 aniwatch
-aniwatch-mygo
 *.out
 *.log
-build/bin/
