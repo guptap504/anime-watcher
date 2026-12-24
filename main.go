@@ -14,6 +14,7 @@ import (
 	"aniwatch-mygo/internal/history"
 	"aniwatch-mygo/internal/miruro"
 	"aniwatch-mygo/internal/mpv"
+	"aniwatch-mygo/internal/subs"
 )
 
 func runSelfTest() int {
@@ -142,6 +143,8 @@ func main() {
 				OpenIINA:    mpv.OpenInIINA,
 				LoadHistory: history.Load,
 				SaveHistory: history.Save,
+				LoadSubs:    subs.Load,
+				SaveSubs:    subs.Save,
 			},
 		})
 

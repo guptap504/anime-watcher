@@ -11,6 +11,7 @@ import (
 	"aniwatch-mygo/internal/history"
 	"aniwatch-mygo/internal/miruro"
 	"aniwatch-mygo/internal/mpv"
+	"aniwatch-mygo/internal/subs"
 )
 
 type fakeMPV struct {
@@ -49,6 +50,27 @@ func noopFetch(context.Context, string, string, string) ([]byte, int, error) {
 	return nil, 200, nil
 }
 
+func newTestApp(fm *fakeMPV, hooks WindowHooks) *App {
+	if hooks.LoadHistory == nil {
+		hooks.LoadHistory = func() []history.Entry { return nil }
+	}
+	if hooks.SaveHistory == nil {
+		hooks.SaveHistory = func([]history.Entry) error { return nil }
+	}
+	if hooks.LoadSubs == nil {
+		hooks.LoadSubs = func() []subs.Subscription { return nil }
+	}
+	if hooks.SaveSubs == nil {
+		hooks.SaveSubs = func([]subs.Subscription) error { return nil }
+	}
+	return New(Options{
+		MPV:          fm,
+		Fetch:        noopFetch,
+		DisableLoops: true,
+		Hooks:        hooks,
+	})
+}
+
 func TestFormatTime(t *testing.T) {
 	cases := map[float64]string{
 		0:    "00:00",
@@ -63,59 +85,67 @@ func TestFormatTime(t *testing.T) {
 	}
 }
 
-func TestHeadlessSearchSelectionAndEpisodeRecordsHistory(t *testing.T) {
+func TestHeadlessHomeDetailAndPlayRecordsHistoryWithoutAutoPlay(t *testing.T) {
 	fm := &fakeMPV{}
 	var saved [][]history.Entry
-	a := New(Options{
-		MPV:          fm,
-		Fetch:        noopFetch,
-		DisableLoops: true,
-		Hooks: WindowHooks{
-			LoadHistory: func() []history.Entry { return nil },
-			SaveHistory: func(e []history.Entry) error {
-				saved = append(saved, e)
-				return nil
-			},
+	a := newTestApp(fm, WindowHooks{
+		SaveHistory: func(e []history.Entry) error {
+			saved = append(saved, e)
+			return nil
 		},
 	})
-	a.results.Set([]miruro.AnimeItem{{
-		ID:      "show1",
-		Title:   "Frieren: Beyond Journey's End",
-		Year:    2023,
-		Score:   91,
-		EpCount: 28,
+	a.heroItems.Set([]miruro.HeroItem{{
+		AnimeItem: miruro.AnimeItem{
+			ID:          "hero1",
+			AnilistID:   "154587",
+			Title:       "Frieren: Beyond Journey's End",
+			Year:        2023,
+			Score:       91,
+			EpCount:     28,
+			Description: "An elf mage reflects on a decade-long adventure.",
+		},
+		LatestEpisode: 28,
+	}})
+	a.trendingItems.Set([]miruro.AnimeItem{{
+		ID:        "show1",
+		AnilistID: "154587",
+		Title:     "Frieren: Beyond Journey's End",
+		Year:      2023,
+		Score:     91,
+		EpCount:   28,
 	}})
 
 	tester := ui.NewTester(a.View, DefaultWinW, DefaultWinH)
 	defer tester.Close()
 
-	// Click brand-new show from search results -> opens Episodes tab, does NOT auto-play.
-	if err := tester.Click("Frieren: Beyond Journey's End"); err != nil {
-		t.Fatalf("click anime: %v", err)
-	}
-	if a.tab.Peek() != TabEpisodes {
-		t.Fatalf("tab = %v, want TabEpisodes", a.tab.Peek())
-	}
-	if !a.loadingEpisodes.Peek() {
-		t.Fatalf("expected loadingEpisodes to be true")
-	}
-	if a.pendingResumeEp != "" || a.selectedEp.Peek() != -1 {
-		t.Fatalf("new show should not auto-play: pendingResumeEp=%q selectedEp=%d", a.pendingResumeEp, a.selectedEp.Peek())
+	if !tester.HasText("Trending Now") {
+		t.Fatalf("expected Trending Now row on Home")
 	}
 
-	// Simulate episodes arriving, then click Episode 2.
-	a.loadingEpisodes.Set(false)
-	a.episodes.Set([]string{"1", "2", "3"})
+	// Click show card -> opens Show Detail modal, does NOT auto-play Ep 1 or enter Watch Mode.
+	if err := tester.Click("Frieren: Beyond Journey's End"); err != nil {
+		t.Fatalf("click trending show: %v", err)
+	}
+	if !a.detailOpen.Peek() {
+		t.Fatalf("expected detail modal to open")
+	}
+	if a.page.Peek() != PageHome || a.selectedEp.Peek() != -1 {
+		t.Fatalf("new show must not auto-play: page=%v selectedEp=%d", a.page.Peek(), a.selectedEp.Peek())
+	}
+
+	// Simulate episodes arriving in Detail modal, then click Episode 2 -> enters Watch Mode & records history.
+	a.detailLoadingEps.Set(false)
+	a.detailEpisodes.Set([]string{"1", "2", "3"})
 	tester.Frame()
 
-	if err := tester.Click("Episode 2"); err != nil {
-		t.Fatalf("click episode 2: %v", err)
+	if err := tester.Click("Play Episode 2"); err != nil {
+		t.Fatalf("click Play Episode 2: %v", err)
 	}
-	if a.selectedEp.Peek() != 1 {
-		t.Fatalf("selectedEp = %d, want 1", a.selectedEp.Peek())
+	if a.detailOpen.Peek() {
+		t.Fatalf("expected detail modal to close when starting playback")
 	}
-	if !a.loadingStream.Peek() {
-		t.Fatalf("expected loadingStream to be true")
+	if a.page.Peek() != PageWatch || a.selectedEp.Peek() != 1 {
+		t.Fatalf("expected Watch Mode on ep idx 1, got page=%v selectedEp=%d", a.page.Peek(), a.selectedEp.Peek())
 	}
 	hist := a.historyEntries.Peek()
 	if len(hist) != 1 || hist[0].ID != "show1" || hist[0].Episode != "2" {
@@ -132,121 +162,202 @@ func TestHeadlessSearchSelectionAndEpisodeRecordsHistory(t *testing.T) {
 	}
 }
 
-func TestHeadlessPreviouslyWatchedSearchResultResumes(t *testing.T) {
+func TestHeadlessContinueWatchingResumesDirectlyInWatchMode(t *testing.T) {
 	fm := &fakeMPV{}
-	a := New(Options{
-		MPV:          fm,
-		Fetch:        noopFetch,
-		DisableLoops: true,
-		Hooks: WindowHooks{
-			LoadHistory: func() []history.Entry {
-				return []history.Entry{{
-					ID:          "show1",
-					Title:       "Frieren: Beyond Journey's End",
-					Episode:     "8",
-					PositionSec: 315.0,
-					DurationSec: 1450.0,
-					Mode:        "sub",
-				}}
-			},
-			SaveHistory: func([]history.Entry) error { return nil },
-		},
-	})
-	a.results.Set([]miruro.AnimeItem{{
-		ID:      "show1",
-		Title:   "Frieren: Beyond Journey's End",
-		Year:    2023,
-		Score:   91,
-		EpCount: 28,
-	}})
-
-	tester := ui.NewTester(a.View, DefaultWinW, DefaultWinH)
-	defer tester.Close()
-
-	if !tester.HasText("Resume Ep 8") {
-		t.Fatalf("expected Resume Ep 8 tag on previously watched search result")
-	}
-	if err := tester.Click("Frieren: Beyond Journey's End"); err != nil {
-		t.Fatalf("click watched search result: %v", err)
-	}
-	if a.tab.Peek() != TabEpisodes || a.pendingResumeEp != "8" || a.pendingResumePos != 315.0 {
-		t.Fatalf("expected auto-resume of Ep 8 at 315s, got tab=%v ep=%q pos=%v", a.tab.Peek(), a.pendingResumeEp, a.pendingResumePos)
-	}
-}
-
-func TestHeadlessRecentlyPlayedResumesSavedEpisodeAndPosition(t *testing.T) {
-	fm := &fakeMPV{}
-	a := New(Options{
-		MPV:          fm,
-		Fetch:        noopFetch,
-		DisableLoops: true,
-		Hooks: WindowHooks{
-			LoadHistory: func() []history.Entry {
-				return []history.Entry{{
-					ID:          "show2",
-					Title:       "Frieren: Beyond Journey's End Season 2",
-					Episode:     "5",
-					PositionSec: 420.0,
-					DurationSec: 1500.0,
-					Mode:        "dub",
-				}}
-			},
-			SaveHistory: func([]history.Entry) error { return nil },
+	a := newTestApp(fm, WindowHooks{
+		LoadHistory: func() []history.Entry {
+			return []history.Entry{{
+				ID:          "show2",
+				Title:       "Frieren Season 2",
+				Episode:     "5",
+				PositionSec: 420.0,
+				DurationSec: 1500.0,
+				Mode:        "dub",
+				UpdatedAt:   time.Now().Unix(),
+			}}
 		},
 	})
 
 	tester := ui.NewTester(a.View, DefaultWinW, DefaultWinH)
 	defer tester.Close()
 
-	if !tester.HasText("Recently Played") {
-		t.Fatalf("expected Recently Played heading, got texts: %v", tester.Texts())
+	if !tester.HasText("Continue Watching") {
+		t.Fatalf("expected Continue Watching row on Home")
 	}
-
-	if err := tester.Click("Resume Frieren: Beyond Journey's End Season 2"); err != nil {
-		t.Fatalf("click history item: %v", err)
+	if err := tester.Click("Resume Frieren Season 2"); err != nil {
+		t.Fatalf("click Continue Watching card: %v", err)
 	}
-	if a.tab.Peek() != TabEpisodes {
-		t.Fatalf("tab = %v, want TabEpisodes", a.tab.Peek())
+	if a.page.Peek() != PageWatch {
+		t.Fatalf("expected PageWatch, got %v", a.page.Peek())
 	}
 	if a.mode.Peek() != ModeDub {
-		t.Fatalf("mode = %v, want ModeDub", a.mode.Peek())
+		t.Fatalf("expected ModeDub, got %v", a.mode.Peek())
 	}
 	if a.pendingResumeEp != "5" || a.pendingResumePos != 420.0 {
-		t.Fatalf("resume = (%q, %v), want (5, 420)", a.pendingResumeEp, a.pendingResumePos)
+		t.Fatalf("expected resume (5, 420), got (%q, %v)", a.pendingResumeEp, a.pendingResumePos)
 	}
-	if !a.loadingEpisodes.Peek() {
-		t.Fatalf("expected loadingEpisodes to be true")
+
+	// Click ← Back returns cleanly to Home and pauses playback if playing.
+	a.mpvStatus.Set(mpv.Status{Ready: true, FileLoaded: true, HasFrame: true, Paused: false})
+	tester.Frame()
+	if err := tester.Click("Back to browse"); err != nil {
+		t.Fatalf("click Back: %v", err)
+	}
+	if a.page.Peek() != PageHome {
+		t.Fatalf("expected return to PageHome, got %v", a.page.Peek())
+	}
+	if len(fm.pausedCalls) == 0 || !fm.pausedCalls[len(fm.pausedCalls)-1] {
+		t.Fatalf("expected playback to pause when leaving Watch Mode")
 	}
 }
 
-func TestHeadlessEscapeExitsFullscreenAndIINAHandoff(t *testing.T) {
+func TestHeadlessSubscribedTrackingScheduleAndFilters(t *testing.T) {
+	fm := &fakeMPV{}
+	now := time.Now()
+	var savedSubs [][]subs.Subscription
+	a := newTestApp(fm, WindowHooks{
+		LoadHistory: func() []history.Entry {
+			return []history.Entry{{
+				ID:              "op1",
+				AnilistID:       "21",
+				Title:           "ONE PIECE",
+				Episode:         "1180",
+				WatchedEpisodes: []string{"1180"},
+				PositionSec:     1400,
+				DurationSec:     1420,
+				UpdatedAt:       now.Unix(),
+			}}
+		},
+		LoadSubs: func() []subs.Subscription {
+			return []subs.Subscription{
+				{
+					ID:            "op1",
+					AnilistID:     "21",
+					Title:         "ONE PIECE",
+					Status:        "RELEASING",
+					LatestAiredEp: 1182,
+					NextAiringEp:  1183,
+					NextAiringAt:  now.Add(5 * time.Hour).Unix(),
+				},
+				{
+					ID:            "done1",
+					AnilistID:     "154587",
+					Title:         "Frieren",
+					Status:        "FINISHED",
+					TotalEpisodes: 28,
+					LatestAiredEp: 28,
+				},
+			}
+		},
+		SaveSubs: func(list []subs.Subscription) error {
+			savedSubs = append(savedSubs, list)
+			return nil
+		},
+	})
+
+	tester := ui.NewTester(a.View, DefaultWinW, DefaultWinH)
+	defer tester.Close()
+
+	// Home shows New Episodes From Your Subscriptions row for ONE PIECE (+2 new).
+	if !tester.HasText("New Episodes From Your Subscriptions") {
+		t.Fatalf("expected New Episodes row on Home")
+	}
+	if got := a.TotalNewSubscribedEpisodes(); got != 1 {
+		t.Fatalf("expected 1 subscribed show with new episodes, got %d", got)
+	}
+
+	// Switch to Subscribed tab.
+	if err := tester.Click("Subscribed"); err != nil {
+		t.Fatalf("click Subscribed tab: %v", err)
+	}
+	if a.page.Peek() != PageSubscribed {
+		t.Fatalf("expected PageSubscribed, got %v", a.page.Peek())
+	}
+	if !tester.HasText("Upcoming Episode Schedule") {
+		t.Fatalf("expected Upcoming Episode Schedule strip")
+	}
+	if !tester.HasText("+2 NEW EPS") {
+		t.Fatalf("expected +2 NEW EPS badge for ONE PIECE, texts: %v", tester.Texts())
+	}
+
+	// Filter to Completed -> Frieren stays, ONE PIECE hidden.
+	if err := tester.Click("Completed"); err != nil {
+		t.Fatalf("click Completed filter: %v", err)
+	}
+	if !tester.HasText("Frieren") {
+		t.Fatalf("expected Frieren under Completed filter")
+	}
+
+	// Unsubscribe Frieren -> persists updated list.
+	if err := tester.Click("Unsubscribe Frieren"); err != nil {
+		t.Fatalf("click Unsubscribe Frieren: %v", err)
+	}
+	if len(a.subscriptions.Peek()) != 1 || len(savedSubs) == 0 {
+		t.Fatalf("expected 1 remaining sub & SaveSubs call, got len=%d saves=%d", len(a.subscriptions.Peek()), len(savedSubs))
+	}
+	if u := tester.Untracked(); len(u) != 0 {
+		t.Fatalf("unexpected untracked signal reads: %v", u)
+	}
+	if ow := tester.OwnedWrites(); len(ow) != 0 {
+		t.Fatalf("unexpected owned writes: %v", ow)
+	}
+}
+
+func TestHeadlessHistoryPageFilterAndRemove(t *testing.T) {
+	fm := &fakeMPV{}
+	now := time.Now()
+	a := newTestApp(fm, WindowHooks{
+		LoadHistory: func() []history.Entry {
+			return []history.Entry{
+				{ID: "h1", Title: "Frieren", Episode: "4", PositionSec: 300, DurationSec: 1500, UpdatedAt: now.Unix()},
+				{ID: "h2", Title: "Dandadan", Episode: "9", PositionSec: 600, DurationSec: 1400, UpdatedAt: now.Add(-48 * time.Hour).Unix()},
+			}
+		},
+	})
+
+	tester := ui.NewTester(a.View, DefaultWinW, DefaultWinH)
+	defer tester.Close()
+
+	if err := tester.Click("History"); err != nil {
+		t.Fatalf("click History tab: %v", err)
+	}
+	if a.page.Peek() != PageHistory {
+		t.Fatalf("expected PageHistory, got %v", a.page.Peek())
+	}
+	if !tester.HasText("Watch History") || !tester.HasText("Today") || !tester.HasText("Frieren") || !tester.HasText("Dandadan") {
+		t.Fatalf("missing expected history content")
+	}
+
+	if err := tester.Click("Remove Dandadan from history"); err != nil {
+		t.Fatalf("click remove Dandadan: %v", err)
+	}
+	if len(a.historyEntries.Peek()) != 1 || a.historyEntries.Peek()[0].ID != "h1" {
+		t.Fatalf("expected Dandadan removed, got %+v", a.historyEntries.Peek())
+	}
+}
+
+func TestHeadlessWatchModeFullscreenHUDAndIINAHandoff(t *testing.T) {
 	fm := &fakeMPV{}
 	var fsCalls []bool
 	var iinaCalled bool
 	var iinaStart float64
 	var iinaTitle string
 
-	a := New(Options{
-		MPV:          fm,
-		Fetch:        noopFetch,
-		DisableLoops: true,
-		Hooks: WindowHooks{
-			HasIINA: true,
-			SetFullScreen: func(v bool) {
-				fsCalls = append(fsCalls, v)
-			},
-			OpenIINA: func(st miruro.PlayableStream, title string, startSec float64) error {
-				iinaCalled = true
-				iinaTitle = title
-				iinaStart = startSec
-				return nil
-			},
-			LoadHistory: func() []history.Entry { return nil },
-			SaveHistory: func([]history.Entry) error { return nil },
+	a := newTestApp(fm, WindowHooks{
+		HasIINA: true,
+		SetFullScreen: func(v bool) {
+			fsCalls = append(fsCalls, v)
+		},
+		OpenIINA: func(st miruro.PlayableStream, title string, startSec float64) error {
+			iinaCalled = true
+			iinaTitle = title
+			iinaStart = startSec
+			return nil
 		},
 	})
+	a.page.Set(PageWatch)
 	a.currentAnime.Set(&miruro.AnimeItem{ID: "show1", Title: "Frieren"})
-	a.episodes.Set([]string{"1"})
+	a.episodes.Set([]string{"1", "2"})
 	a.selectedEp.Set(0)
 	a.mpvStatus.Set(mpv.Status{Ready: true, FileLoaded: true, HasFrame: true, TimePos: 123.0, Duration: 1400.0})
 	a.variants.Set([]miruro.PlayableStream{{
@@ -259,11 +370,8 @@ func TestHeadlessEscapeExitsFullscreenAndIINAHandoff(t *testing.T) {
 	// Enter fullscreen, verify HUD auto-hides after 3s, then Escape exits fullscreen.
 	a.ToggleFullscreen()
 	tester.Frame()
-	if !a.fullscreen.Peek() || a.sidebarOpen.Peek() {
-		t.Fatalf("expected fullscreen=true, sidebarOpen=false")
-	}
-	if !a.hudVisible.Peek() {
-		t.Fatalf("expected HUD visible right after entering fullscreen")
+	if !a.fullscreen.Peek() || !a.hudVisible.Peek() {
+		t.Fatalf("expected fullscreen=true, hudVisible=true")
 	}
 	tester.Advance(3100 * time.Millisecond)
 	if a.hudVisible.Peek() {
@@ -271,8 +379,8 @@ func TestHeadlessEscapeExitsFullscreenAndIINAHandoff(t *testing.T) {
 	}
 
 	tester.Key(0, ui.KeyEscape)
-	if a.fullscreen.Peek() || !a.sidebarOpen.Peek() || !a.hudVisible.Peek() {
-		t.Fatalf("Escape did not exit fullscreen cleanly: fs=%v side=%v hud=%v", a.fullscreen.Peek(), a.sidebarOpen.Peek(), a.hudVisible.Peek())
+	if a.fullscreen.Peek() || !a.hudVisible.Peek() {
+		t.Fatalf("Escape did not exit fullscreen cleanly: fs=%v hud=%v", a.fullscreen.Peek(), a.hudVisible.Peek())
 	}
 	if len(fsCalls) != 2 || !fsCalls[0] || fsCalls[1] {
 		t.Fatalf("unexpected SetFullScreen calls: %v", fsCalls)
@@ -282,11 +390,8 @@ func TestHeadlessEscapeExitsFullscreenAndIINAHandoff(t *testing.T) {
 	if err := tester.Click("IINA"); err != nil {
 		t.Fatalf("click IINA: %v", err)
 	}
-	if !iinaCalled {
-		t.Fatalf("expected OpenIINA to be called")
-	}
-	if iinaTitle != "Frieren — Episode 1" || iinaStart != 123.0 {
-		t.Fatalf("unexpected IINA handoff args: title=%q start=%v", iinaTitle, iinaStart)
+	if !iinaCalled || iinaTitle != "Frieren — Episode 1" || iinaStart != 123.0 {
+		t.Fatalf("unexpected IINA handoff: called=%v title=%q start=%v", iinaCalled, iinaTitle, iinaStart)
 	}
 	if len(fm.pausedCalls) == 0 || !fm.pausedCalls[len(fm.pausedCalls)-1] {
 		t.Fatalf("expected embedded mpv to be paused on IINA handoff")
@@ -295,15 +400,8 @@ func TestHeadlessEscapeExitsFullscreenAndIINAHandoff(t *testing.T) {
 
 func TestHeadlessSeekBarNeverSeeksOnHoverOnlyClickAndDrag(t *testing.T) {
 	fm := &fakeMPV{}
-	a := New(Options{
-		MPV:          fm,
-		Fetch:        noopFetch,
-		DisableLoops: true,
-		Hooks: WindowHooks{
-			LoadHistory: func() []history.Entry { return nil },
-			SaveHistory: func([]history.Entry) error { return nil },
-		},
-	})
+	a := newTestApp(fm, WindowHooks{})
+	a.page.Set(PageWatch)
 	a.mpvStatus.Set(mpv.Status{Ready: true, FileLoaded: true, HasFrame: true, TimePos: 100.0, Duration: 1000.0})
 
 	tester := ui.NewTester(a.View, DefaultWinW, DefaultWinH)
@@ -346,17 +444,9 @@ func TestHeadlessSeekBarNeverSeeksOnHoverOnlyClickAndDrag(t *testing.T) {
 	}
 }
 
-func TestHeadlessSearchInputTypingDoesNotTriggerPlaybackShortcuts(t *testing.T) {
+func TestHeadlessSearchInputTypingAndRender(t *testing.T) {
 	fm := &fakeMPV{status: mpv.Status{Ready: true, FileLoaded: true, HasFrame: true, Duration: 1000}}
-	a := New(Options{
-		MPV:          fm,
-		Fetch:        noopFetch,
-		DisableLoops: true,
-		Hooks: WindowHooks{
-			LoadHistory: func() []history.Entry { return nil },
-			SaveHistory: func([]history.Entry) error { return nil },
-		},
-	})
+	a := newTestApp(fm, WindowHooks{})
 	a.mpvStatus.Set(fm.status)
 
 	tester := ui.NewTester(a.View, DefaultWinW, DefaultWinH)
@@ -373,13 +463,13 @@ func TestHeadlessSearchInputTypingDoesNotTriggerPlaybackShortcuts(t *testing.T) 
 			a.fullscreen.Peek(), fm.toggleMutes, fm.togglePauses, fm.toggleSubs)
 	}
 
-	// Pressing Enter submits search.
+	// Pressing Enter switches to PageSearch and begins search.
 	tester.Key(0, ui.KeyEnter)
-	if !a.loadingSearch.Peek() {
-		t.Fatalf("expected Enter in search box to submit search")
+	if a.page.Peek() != PageSearch || !a.loadingSearch.Peek() {
+		t.Fatalf("expected Enter to enter PageSearch & start loading: page=%v loading=%v", a.page.Peek(), a.loadingSearch.Peek())
 	}
 
-	// Verify full CPU rasterization completes cleanly with non-empty image.
+	// Full CPU rasterization completes cleanly.
 	img := tester.Image()
 	if img == nil || img.Bounds().Dx() != DefaultWinW || img.Bounds().Dy() != DefaultWinH {
 		t.Fatalf("unexpected rendered image bounds: %v", img)

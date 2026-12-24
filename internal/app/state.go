@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"image"
 	"math"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -13,23 +15,44 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"aniwatch-mygo/internal/anilist"
 	"aniwatch-mygo/internal/history"
+	"aniwatch-mygo/internal/imgcache"
 	"aniwatch-mygo/internal/miruro"
 	"aniwatch-mygo/internal/mpv"
+	"aniwatch-mygo/internal/subs"
 )
 
 const (
 	DefaultWinW = 1280
 	DefaultWinH = 800
-	SidebarW    = 340
+	DrawerW     = 330
+
+	posterCacheDim   = 260
+	backdropCacheDim = 1100
+	logoCacheDim     = 520
 )
 
-// SidebarTab selects between search/recent list and episode grid.
-type SidebarTab int
+// Page identifies the top-level screen in Anime Watcher.
+type Page int
 
 const (
-	TabResults SidebarTab = iota
-	TabEpisodes
+	PageHome Page = iota
+	PageSubscribed
+	PageHistory
+	PageSearch
+	PageWatch
+)
+
+// SubFilter filters the Subscribed library view.
+type SubFilter int
+
+const (
+	SubFilterAll SubFilter = iota
+	SubFilterNew
+	SubFilterAiring
+	SubFilterUpcoming
+	SubFilterCompleted
 )
 
 // PlayMode selects subbed or dubbed anime tracks.
@@ -57,7 +80,7 @@ func PlayModeFromString(s string) PlayMode {
 // FetchFunc abstracts HTTP fetching for testing.
 type FetchFunc func(ctx context.Context, targetURL, referer, origin string) ([]byte, int, error)
 
-// WindowHooks bridges native window operations (fullscreen toggle, quit, title).
+// WindowHooks bridges native window operations and persistence.
 type WindowHooks struct {
 	SetFullScreen func(bool)
 	IsFullScreen  func() bool
@@ -67,40 +90,72 @@ type WindowHooks struct {
 	HasIINA       bool
 	LoadHistory   func() []history.Entry
 	SaveHistory   func([]history.Entry) error
+	LoadSubs      func() []subs.Subscription
+	SaveSubs      func([]subs.Subscription) error
 }
 
 // Options configures a new App controller.
 type Options struct {
 	MPV          mpv.Backend
 	Fetch        FetchFunc
+	AniList      *anilist.Client
+	ImageCache   *imgcache.Cache
 	Hooks        WindowHooks
 	DisableLoops bool // used by headless unit tests that drive state directly
 }
 
 // App holds all reactive UI state, playback orchestration, and async workers.
 type App struct {
-	mpv     mpv.Backend
-	fetch   FetchFunc
-	hooks   WindowHooks
-	noLoops bool
-	hasIINA bool
+	mpv      mpv.Backend
+	fetch    FetchFunc
+	al       *anilist.Client
+	imgCache *imgcache.Cache
+	hooks    WindowHooks
+	noLoops  bool
+	hasIINA  bool
 
-	// Reactive UI signals (always written on the UI thread).
-	searchQuery *ui.Signal[string]
-	mode        *ui.Signal[PlayMode]
-	tab         *ui.Signal[SidebarTab]
-	sidebarOpen *ui.Signal[bool]
-	fullscreen  *ui.Signal[bool]
-	hudVisible  *ui.Signal[bool]
+	// Navigation & Browse state
+	page                *ui.Signal[Page]
+	lastBrowsePage      Page
+	subFilter           *ui.Signal[SubFilter]
+	searchQuery         *ui.Signal[string]
+	historyQuery        *ui.Signal[string]
+	confirmClearHistory *ui.Signal[bool]
+	mode                *ui.Signal[PlayMode]
+	clockTick           *ui.Signal[int64]
 
+	// Home discovery feeds
+	heroItems     *ui.Signal[[]miruro.HeroItem]
+	heroIndex     *ui.Signal[int]
+	trendingItems *ui.Signal[[]miruro.AnimeItem]
+	airingItems   *ui.Signal[[]miruro.AnimeItem]
+	upcomingItems *ui.Signal[[]miruro.AnimeItem]
+	popularItems  *ui.Signal[[]miruro.AnimeItem]
+	loadingHome   *ui.Signal[bool]
+	homeError     *ui.Signal[string]
+
+	// Search, History, Subscriptions, Image bitmaps
 	results        *ui.Signal[[]miruro.AnimeItem]
 	historyEntries *ui.Signal[[]history.Entry]
-	covers         *ui.Signal[map[string]*ui.Bitmap]
+	subscriptions  *ui.Signal[[]subs.Subscription]
+	refreshingSubs *ui.Signal[bool]
+	images         *ui.Signal[map[string]*ui.Bitmap]
 
-	currentAnime *ui.Signal[*miruro.AnimeItem]
-	episodes     *ui.Signal[[]string]
-	selectedEp   *ui.Signal[int] // -1 = none
+	// Show Detail Modal state
+	detailOpen       *ui.Signal[bool]
+	detailAnime      *ui.Signal[*miruro.AnimeItem]
+	detailEpisodes   *ui.Signal[[]string]
+	detailLoadingEps *ui.Signal[bool]
+	detailRelations  *ui.Signal[[]anilist.RelationItem]
+	detailError      *ui.Signal[string]
 
+	// Active Watch Mode & Playback state
+	currentAnime    *ui.Signal[*miruro.AnimeItem]
+	episodes        *ui.Signal[[]string]
+	selectedEp      *ui.Signal[int] // -1 = none
+	drawerOpen      *ui.Signal[bool]
+	fullscreen      *ui.Signal[bool]
+	hudVisible      *ui.Signal[bool]
 	candidates      *ui.Signal[[]miruro.StreamCandidate]
 	activeCandidate *ui.Signal[int]
 	variants        *ui.Signal[[]miruro.PlayableStream]
@@ -126,6 +181,7 @@ type App struct {
 
 	// Non-reactive internal tracking (accessed on UI thread unless noted).
 	seeking           bool
+	heroHovered       bool
 	pendingResumeEp   string
 	pendingResumePos  float64
 	pendingStartSec   float64
@@ -134,10 +190,13 @@ type App struct {
 	lastSavedPos      float64
 	hudCancel         func()
 
-	searchGen    atomic.Uint64
-	epGen        atomic.Uint64
-	streamGen    atomic.Uint64
-	coverLoading sync.Map // map[string]struct{}
+	searchGen atomic.Uint64
+	epGen     atomic.Uint64
+	detailGen atomic.Uint64
+	streamGen atomic.Uint64
+
+	idMapMu         sync.RWMutex
+	anilistToMiruro map[string]string
 
 	stageMu sync.Mutex
 	stageW  float32
@@ -148,13 +207,14 @@ type App struct {
 	frameBufs  [2]*image.RGBA
 	frameIdx   int
 	frameWake  chan struct{}
+	bgOnce     sync.Once
 	stopOnce   sync.Once
 	stopCh     chan struct{}
 	baseCtx    context.Context
 	cancelBase context.CancelFunc
 }
 
-// New creates a new Anime Watcher application controller.
+// New creates a new Netflix-style Anime Watcher application controller.
 func New(opts Options) *App {
 	backend := opts.MPV
 	if backend == nil {
@@ -164,12 +224,26 @@ func New(opts Options) *App {
 	if fetchFn == nil {
 		fetchFn = miruro.Fetch
 	}
+	alClient := opts.AniList
+	if alClient == nil {
+		alClient = anilist.NewClient()
+	}
+	cache := opts.ImageCache
+	if cache == nil {
+		cache = imgcache.New("", 160, 6)
+	}
 	hooks := opts.Hooks
 	if hooks.LoadHistory == nil {
 		hooks.LoadHistory = history.Load
 	}
 	if hooks.SaveHistory == nil {
 		hooks.SaveHistory = history.Save
+	}
+	if hooks.LoadSubs == nil {
+		hooks.LoadSubs = subs.Load
+	}
+	if hooks.SaveSubs == nil {
+		hooks.SaveSubs = subs.Save
 	}
 	if hooks.OpenIINA == nil {
 		hooks.OpenIINA = mpv.OpenInIINA
@@ -179,48 +253,80 @@ func New(opts Options) *App {
 	baseCtx, cancelBase := context.WithCancel(context.Background())
 
 	a := &App{
-		mpv:             backend,
-		fetch:           fetchFn,
-		hooks:           hooks,
-		noLoops:         opts.DisableLoops,
-		hasIINA:         hooks.HasIINA,
-		searchQuery:     ui.NewSignal(""),
-		mode:            ui.NewSignal(ModeSub),
-		tab:             ui.NewSignal(TabResults),
-		sidebarOpen:     ui.NewSignal(true),
-		fullscreen:      ui.NewSignal(false),
-		hudVisible:      ui.NewSignal(true),
-		results:         ui.NewSignalFunc[[]miruro.AnimeItem](nil, nil),
-		historyEntries:  ui.NewSignalFunc[[]history.Entry](nil, nil),
-		covers:          ui.NewSignalFunc[map[string]*ui.Bitmap](map[string]*ui.Bitmap{}, nil),
-		currentAnime:    ui.NewSignalFunc[*miruro.AnimeItem](nil, nil),
-		episodes:        ui.NewSignalFunc[[]string](nil, nil),
-		selectedEp:      ui.NewSignal(-1),
-		candidates:      ui.NewSignalFunc[[]miruro.StreamCandidate](nil, nil),
-		activeCandidate: ui.NewSignal(0),
-		variants:        ui.NewSignalFunc[[]miruro.PlayableStream](nil, nil),
-		activeVariant:   ui.NewSignal(0),
-		loadingSearch:   ui.NewSignal(false),
-		loadingEpisodes: ui.NewSignal(false),
-		loadingStream:   ui.NewSignal(false),
-		statusText:      ui.NewSignal("Search for an anime or resume a recently played show"),
-		errorText:       ui.NewSignal(""),
-		mpvError:        ui.NewSignal(""),
-		mpvStatus:       ui.NewSignal(mpv.Status{Volume: 100, SubVisible: true}),
-		volume:          ui.NewSignal(100.0),
-		videoBmp:        ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 2, 2))),
-		stageW:          900,
-		stageH:          540,
-		lastSavedPos:    -100,
-		frameWake:       make(chan struct{}, 1),
-		stopCh:          make(chan struct{}),
-		baseCtx:         baseCtx,
-		cancelBase:      cancelBase,
+		mpv:                 backend,
+		fetch:               fetchFn,
+		al:                  alClient,
+		imgCache:            cache,
+		hooks:               hooks,
+		noLoops:             opts.DisableLoops,
+		hasIINA:             hooks.HasIINA,
+		page:                ui.NewSignal(PageHome),
+		lastBrowsePage:      PageHome,
+		subFilter:           ui.NewSignal(SubFilterAll),
+		searchQuery:         ui.NewSignal(""),
+		historyQuery:        ui.NewSignal(""),
+		confirmClearHistory: ui.NewSignal(false),
+		mode:                ui.NewSignal(ModeSub),
+		clockTick:           ui.NewSignal(time.Now().Unix()),
+		heroItems:           ui.NewSignalFunc[[]miruro.HeroItem](nil, nil),
+		heroIndex:           ui.NewSignal(0),
+		trendingItems:       ui.NewSignalFunc[[]miruro.AnimeItem](nil, nil),
+		airingItems:         ui.NewSignalFunc[[]miruro.AnimeItem](nil, nil),
+		upcomingItems:       ui.NewSignalFunc[[]miruro.AnimeItem](nil, nil),
+		popularItems:        ui.NewSignalFunc[[]miruro.AnimeItem](nil, nil),
+		loadingHome:         ui.NewSignal(false),
+		homeError:           ui.NewSignal(""),
+		results:             ui.NewSignalFunc[[]miruro.AnimeItem](nil, nil),
+		historyEntries:      ui.NewSignalFunc[[]history.Entry](nil, nil),
+		subscriptions:       ui.NewSignalFunc[[]subs.Subscription](nil, nil),
+		refreshingSubs:      ui.NewSignal(false),
+		images:              ui.NewSignalFunc[map[string]*ui.Bitmap](map[string]*ui.Bitmap{}, nil),
+		detailOpen:          ui.NewSignal(false),
+		detailAnime:         ui.NewSignalFunc[*miruro.AnimeItem](nil, nil),
+		detailEpisodes:      ui.NewSignalFunc[[]string](nil, nil),
+		detailLoadingEps:    ui.NewSignal(false),
+		detailRelations:     ui.NewSignalFunc[[]anilist.RelationItem](nil, nil),
+		detailError:         ui.NewSignal(""),
+		currentAnime:        ui.NewSignalFunc[*miruro.AnimeItem](nil, nil),
+		episodes:            ui.NewSignalFunc[[]string](nil, nil),
+		selectedEp:          ui.NewSignal(-1),
+		drawerOpen:          ui.NewSignal(false),
+		fullscreen:          ui.NewSignal(false),
+		hudVisible:          ui.NewSignal(true),
+		candidates:          ui.NewSignalFunc[[]miruro.StreamCandidate](nil, nil),
+		activeCandidate:     ui.NewSignal(0),
+		variants:            ui.NewSignalFunc[[]miruro.PlayableStream](nil, nil),
+		activeVariant:       ui.NewSignal(0),
+		loadingSearch:       ui.NewSignal(false),
+		loadingEpisodes:     ui.NewSignal(false),
+		loadingStream:       ui.NewSignal(false),
+		statusText:          ui.NewSignal("Pick a show from Home or search to start watching"),
+		errorText:           ui.NewSignal(""),
+		mpvError:            ui.NewSignal(""),
+		mpvStatus:           ui.NewSignal(mpv.Status{Volume: 100, SubVisible: true}),
+		volume:              ui.NewSignal(100.0),
+		videoBmp:            ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 2, 2))),
+		anilistToMiruro:     make(map[string]string),
+		stageW:              960,
+		stageH:              560,
+		lastSavedPos:        -100,
+		frameWake:           make(chan struct{}, 1),
+		stopCh:              make(chan struct{}),
+		baseCtx:             baseCtx,
+		cancelBase:          cancelBase,
 	}
 
-	saved := hooks.LoadHistory()
-	if len(saved) > 0 {
+	if saved := hooks.LoadHistory(); len(saved) > 0 {
 		a.historyEntries.Set(saved)
+		for _, h := range saved {
+			a.rememberIDMapping(h.AnilistID, h.ID)
+		}
+	}
+	if savedSubs := hooks.LoadSubs(); len(savedSubs) > 0 {
+		a.subscriptions.Set(savedSubs)
+		for _, s := range savedSubs {
+			a.rememberIDMapping(s.AnilistID, s.ID)
+		}
 	}
 
 	if err := a.mpv.Init(); err != nil {
@@ -237,14 +343,20 @@ func New(opts Options) *App {
 	return a
 }
 
-// StartBackground starts the mpv status/frame polling loop and history cover fetcher.
-// Must be called once the UI view has mounted and captured uiCtx.
+// StartBackground launches the mpv loop, initial Home feed, subscription refresh, and live countdown ticker.
 func (a *App) StartBackground() {
 	if a.noLoops {
 		return
 	}
-	a.fetchHistoryCovers()
-	go a.videoAndStatusLoop()
+	a.bgOnce.Do(func() {
+		a.prefetchHistoryAndSubImages()
+		a.LoadHomeFeed()
+		if len(a.subscriptions.Peek()) > 0 {
+			a.RefreshSubscriptions(true)
+		}
+		go a.videoAndStatusLoop()
+		go a.periodicLoop()
+	})
 }
 
 // Shutdown persists live watch progress, stops background loops, and shuts down libmpv.
@@ -266,6 +378,793 @@ func (a *App) post(fn func()) {
 		fn()
 	}
 }
+
+func (a *App) toast(msg string) {
+	if a.uiCtx != nil && msg != "" {
+		a.uiCtx.Toast(msg)
+	}
+}
+
+func (a *App) rememberIDMapping(anilistID, miruroID string) {
+	if anilistID == "" || miruro.IsVirtualID(miruroID) {
+		return
+	}
+	a.idMapMu.Lock()
+	a.anilistToMiruro[anilistID] = miruroID
+	a.idMapMu.Unlock()
+}
+
+func (a *App) lookupMiruroID(anilistID string) string {
+	if anilistID == "" {
+		return ""
+	}
+	a.idMapMu.RLock()
+	id := a.anilistToMiruro[anilistID]
+	a.idMapMu.RUnlock()
+	return id
+}
+
+func (a *App) periodicLoop() {
+	minuteTick := time.NewTicker(60 * time.Second)
+	heroTick := time.NewTicker(12 * time.Second)
+	subRefreshTick := time.NewTicker(30 * time.Minute)
+	defer minuteTick.Stop()
+	defer heroTick.Stop()
+	defer subRefreshTick.Stop()
+
+	for {
+		select {
+		case <-a.stopCh:
+			return
+		case now := <-minuteTick.C:
+			ts := now.Unix()
+			a.post(func() {
+				a.clockTick.Set(ts)
+			})
+		case <-heroTick.C:
+			a.post(func() {
+				if a.page.Peek() == PageHome && !a.detailOpen.Peek() && !a.heroHovered {
+					heroes := a.heroItems.Peek()
+					if len(heroes) > 1 {
+						a.heroIndex.Set((a.heroIndex.Peek() + 1) % len(heroes))
+					}
+				}
+			})
+		case <-subRefreshTick.C:
+			a.post(func() {
+				if len(a.subscriptions.Peek()) > 0 {
+					a.RefreshSubscriptions(true)
+				}
+			})
+		}
+	}
+}
+
+// --- Navigation Actions ---
+
+func (a *App) Navigate(p Page) {
+	if p != PageWatch && p != PageSearch {
+		a.lastBrowsePage = p
+	}
+	if p != PageWatch && a.fullscreen.Peek() {
+		a.ExitFullscreen()
+	}
+	if p != PageWatch && a.page.Peek() == PageWatch {
+		a.FlushLiveProgress()
+		st := a.mpvStatus.Peek()
+		if st.HasFrame && !st.Paused {
+			a.mpv.SetPause(true)
+		}
+	}
+	a.page.Set(p)
+	a.updateWindowTitle()
+}
+
+func (a *App) BackFromWatch() {
+	if a.fullscreen.Peek() {
+		a.ExitFullscreen()
+	}
+	a.FlushLiveProgress()
+	st := a.mpvStatus.Peek()
+	if st.HasFrame && !st.Paused {
+		a.mpv.SetPause(true)
+	}
+	target := a.lastBrowsePage
+	if target == PageWatch {
+		target = PageHome
+	}
+	a.page.Set(target)
+	a.updateWindowTitle()
+}
+
+func (a *App) ReturnToPlayer() {
+	if a.currentAnime.Peek() == nil {
+		return
+	}
+	a.detailOpen.Set(false)
+	a.page.Set(PageWatch)
+	a.updateWindowTitle()
+}
+
+func (a *App) SetHeroIndex(idx int) {
+	heroes := a.heroItems.Peek()
+	if len(heroes) == 0 {
+		return
+	}
+	idx = ((idx % len(heroes)) + len(heroes)) % len(heroes)
+	a.heroIndex.Set(idx)
+}
+
+func (a *App) FocusSearch() {
+	if a.page.Peek() == PageWatch {
+		a.BackFromWatch()
+	}
+	a.detailOpen.Set(false)
+	if a.searchInput.Valid() {
+		a.searchInput.Focus()
+	}
+}
+
+// --- Home Feed Loading ---
+
+func (a *App) LoadHomeFeed() {
+	a.loadingHome.Set(true)
+	a.homeError.Set("")
+	if a.noLoops {
+		return
+	}
+
+	// 1) Fetch miruro.cx/ home page (Hero Spotlight with HD backdrops + Airing + Upcoming)
+	go func() {
+		body, code, err := a.fetch(a.baseCtx, miruro.HomeURL(), "", "")
+		a.post(func() {
+			a.loadingHome.Set(false)
+			if err != nil || code < 200 || code >= 300 {
+				if len(a.trendingItems.Peek()) == 0 {
+					a.homeError.Set(fmt.Sprintf("Could not load miruro.cx home feed (HTTP %d).", code))
+				}
+				return
+			}
+			feed := miruro.ParseHome(string(body))
+			for _, h := range feed.Hero {
+				a.rememberIDMapping(h.AnilistID, h.ID)
+			}
+			for _, it := range feed.Airing {
+				a.rememberIDMapping(it.AnilistID, it.ID)
+			}
+			for _, it := range feed.Upcoming {
+				a.rememberIDMapping(it.AnilistID, it.ID)
+			}
+
+			if len(feed.Hero) > 0 {
+				a.heroItems.Set(feed.Hero)
+				a.heroIndex.Set(0)
+				for i, h := range feed.Hero {
+					if i < 6 {
+						a.requestImage(h.BackdropURL, backdropCacheDim)
+						a.requestImage(h.LogoURL, logoCacheDim)
+						a.requestImage(h.CoverURL, posterCacheDim)
+					}
+				}
+			}
+			if len(feed.Airing) > 0 {
+				a.airingItems.Set(feed.Airing)
+				if len(a.trendingItems.Peek()) == 0 {
+					a.trendingItems.Set(feed.Airing)
+				}
+				a.prefetchItemImages(feed.Airing, 18)
+			}
+			if len(feed.Upcoming) > 0 {
+				a.upcomingItems.Set(feed.Upcoming)
+				a.prefetchItemImages(feed.Upcoming, 14)
+			}
+		})
+	}()
+
+	// 2) Enrich with AniList GraphQL Catalog (Trending + Popular + HD banners)
+	go func() {
+		cat, err := a.al.FetchCatalog(a.baseCtx)
+		if err != nil {
+			return
+		}
+		a.post(func() {
+			toItems := func(list []anilist.MediaInfo) []miruro.AnimeItem {
+				out := make([]miruro.AnimeItem, 0, len(list))
+				for _, m := range list {
+					it := m.ToAnimeItem()
+					if known := a.lookupMiruroID(it.AnilistID); known != "" {
+						it.ID = known
+					}
+					out = append(out, it)
+				}
+				return out
+			}
+
+			trending := toItems(cat.Trending)
+			popular := toItems(cat.Popular)
+			if len(trending) > 0 {
+				a.trendingItems.Set(trending)
+				a.prefetchItemImages(trending, 18)
+				// Fallback Hero from AniList trending if miruro hero was empty
+				if len(a.heroItems.Peek()) == 0 {
+					var fallback []miruro.HeroItem
+					for _, it := range trending {
+						if it.BackdropURL != "" {
+							fallback = append(fallback, miruro.HeroItem{AnimeItem: it})
+							a.requestImage(it.BackdropURL, backdropCacheDim)
+						}
+						if len(fallback) >= 5 {
+							break
+						}
+					}
+					if len(fallback) > 0 {
+						a.heroItems.Set(fallback)
+					}
+				}
+			}
+			if len(popular) > 0 {
+				a.popularItems.Set(popular)
+				a.prefetchItemImages(popular, 18)
+			}
+		})
+	}()
+}
+
+// --- Show Detail Modal & On-Demand Resolution ---
+
+// OpenDetail opens the Netflix-style Show Detail modal without auto-playing any episode.
+func (a *App) OpenDetail(item miruro.AnimeItem) {
+	if miruro.IsVirtualID(item.ID) {
+		if known := a.lookupMiruroID(item.AnilistID); known != "" {
+			item.ID = known
+		}
+	}
+	if sub, ok := subs.Find(a.subscriptions.Peek(), item.ID, item.AnilistID); ok {
+		if item.BackdropURL == "" {
+			item.BackdropURL = sub.BackdropURL
+		}
+		if item.NextAiringAt == 0 && sub.NextAiringAt > 0 {
+			item.NextAiringEp = sub.NextAiringEp
+			item.NextAiringAt = sub.NextAiringAt
+		}
+		if item.Status == "" {
+			item.Status = sub.Status
+		}
+	}
+	copyItem := item
+	a.detailAnime.Set(&copyItem)
+	a.detailEpisodes.Set(nil)
+	a.detailRelations.Set(nil)
+	a.detailError.Set("")
+	a.detailLoadingEps.Set(true)
+	a.detailOpen.Set(true)
+
+	a.requestImage(item.CoverURL, posterCacheDim)
+	a.requestImage(item.BackdropURL, backdropCacheDim)
+	a.requestImage(item.LogoURL, logoCacheDim)
+
+	gen := a.detailGen.Add(1)
+	if a.noLoops {
+		return
+	}
+
+	// Fetch AniList extended metadata (banner, genres, nextAiringEpisode, related seasons)
+	if alID := miruro.ParseAnilistID(item.AnilistID); alID > 0 {
+		go func() {
+			info, err := a.al.FetchMediaDetails(a.baseCtx, alID)
+			if err != nil {
+				return
+			}
+			a.post(func() {
+				if a.detailGen.Load() != gen {
+					return
+				}
+				cur := a.detailAnime.Peek()
+				if cur == nil {
+					return
+				}
+				merged := *cur
+				if merged.BackdropURL == "" && info.BannerURL != "" {
+					merged.BackdropURL = info.BannerURL
+					a.requestImage(info.BannerURL, backdropCacheDim)
+				}
+				if merged.CoverURL == "" && info.CoverURL != "" {
+					merged.CoverURL = info.CoverURL
+					a.requestImage(info.CoverURL, posterCacheDim)
+				}
+				if merged.Description == "" && info.Description != "" {
+					merged.Description = info.Description
+				}
+				if len(merged.Genres) == 0 && len(info.Genres) > 0 {
+					merged.Genres = info.Genres
+				}
+				if merged.Score == 0 && info.Score > 0 {
+					merged.Score = uint64(info.Score)
+				}
+				if merged.Year == 0 && info.Year > 0 {
+					merged.Year = uint64(info.Year)
+				}
+				if merged.EpCount == 0 && info.Episodes > 0 {
+					merged.EpCount = uint64(info.Episodes)
+				}
+				if info.Status != "" {
+					merged.Status = info.Status
+				}
+				if info.NextAiring != nil {
+					merged.NextAiringEp = uint64(max(0, info.NextAiring.Episode))
+					merged.NextAiringAt = info.NextAiring.AiringAt
+				}
+				a.detailAnime.Set(&merged)
+				a.detailRelations.Set(info.Relations)
+				for _, rel := range info.Relations {
+					a.requestImage(rel.CoverURL, posterCacheDim)
+				}
+			})
+		}()
+	}
+
+	// Resolve Miruro ID if needed, then fetch Miruro episodes list
+	go func() {
+		showID := item.ID
+		if miruro.IsVirtualID(showID) {
+			resolved, ok := a.resolveMiruroShow(a.baseCtx, item.AnilistID, item.Title)
+			if !ok {
+				a.post(func() {
+					if a.detailGen.Load() != gen {
+						return
+					}
+					a.detailLoadingEps.Set(false)
+					a.detailError.Set("Not found on miruro.cx yet. You can still subscribe to track releases.")
+				})
+				return
+			}
+			showID = resolved.ID
+			a.rememberIDMapping(item.AnilistID, showID)
+			a.post(func() {
+				if a.detailGen.Load() != gen {
+					return
+				}
+				if cur := a.detailAnime.Peek(); cur != nil {
+					updated := *cur
+					updated.ID = showID
+					if updated.SubCount == 0 {
+						updated.SubCount = resolved.SubCount
+					}
+					if updated.DubCount == 0 {
+						updated.DubCount = resolved.DubCount
+					}
+					a.detailAnime.Set(&updated)
+				}
+			})
+		}
+
+		body, code, err := a.fetch(a.baseCtx, miruro.WatchURL(showID, "1"), "", "")
+		a.post(func() {
+			if a.detailGen.Load() != gen {
+				return
+			}
+			a.detailLoadingEps.Set(false)
+			if err != nil || code < 200 || code >= 300 {
+				a.detailError.Set(fmt.Sprintf("Could not load episodes (HTTP %d).", code))
+				return
+			}
+			eps := miruro.ParseEpisodes(string(body))
+			a.detailEpisodes.Set(eps)
+			if len(eps) == 0 {
+				a.detailError.Set("No episodes released yet.")
+			}
+		})
+	}()
+}
+
+// CloseDetail dismisses the Show Detail modal.
+func (a *App) CloseDetail() {
+	a.detailOpen.Set(false)
+}
+
+// OpenRelatedSeason switches the Show Detail modal to a prequel/sequel season.
+func (a *App) OpenRelatedSeason(rel anilist.RelationItem) {
+	item := miruro.AnimeItem{
+		ID:          fmt.Sprintf("anilist:%d", rel.ID),
+		AnilistID:   strconv.Itoa(rel.ID),
+		Title:       rel.Title,
+		Romaji:      rel.Romaji,
+		Format:      rel.Format,
+		Status:      rel.Status,
+		Year:        uint64(max(0, rel.Year)),
+		Score:       uint64(max(0, rel.Score)),
+		EpCount:     uint64(max(0, rel.Episodes)),
+		CoverURL:    rel.CoverURL,
+		BackdropURL: rel.BannerURL,
+	}
+	a.OpenDetail(item)
+}
+
+func (a *App) resolveMiruroShow(ctx context.Context, anilistID, title string) (miruro.AnimeItem, bool) {
+	if known := a.lookupMiruroID(anilistID); known != "" {
+		return miruro.AnimeItem{ID: known, AnilistID: anilistID, Title: title}, true
+	}
+	if strings.TrimSpace(title) == "" {
+		return miruro.AnimeItem{}, false
+	}
+	body, code, err := a.fetch(ctx, miruro.SearchURL(title), "", "")
+	if err != nil || code < 200 || code >= 300 {
+		return miruro.AnimeItem{}, false
+	}
+	items := miruro.ParseSearchResults(string(body))
+	matched, ok := miruro.MatchByAnilistOrTitle(items, anilistID, title)
+	if ok {
+		a.rememberIDMapping(anilistID, matched.ID)
+	}
+	return matched, ok
+}
+
+// PlayFromDetail starts watching a specific episode (or resumes saved progress when ep == "") from the Detail modal.
+func (a *App) PlayFromDetail(ep string) {
+	item := a.detailAnime.Peek()
+	if item == nil {
+		return
+	}
+	eps := a.detailEpisodes.Peek()
+	copyItem := *item
+	a.detailOpen.Set(false)
+
+	// If history exists and no specific episode was requested, resume saved episode & timestamp!
+	if ep == "" {
+		if h, ok := history.FindByShow(a.historyEntries.Peek(), copyItem.ID, copyItem.AnilistID); ok && h.Episode != "" {
+			if miruro.IsVirtualID(h.ID) && !miruro.IsVirtualID(copyItem.ID) {
+				h.ID = copyItem.ID
+			}
+			a.ResumeHistory(h)
+			return
+		}
+		if len(eps) > 0 {
+			ep = eps[0]
+		} else {
+			ep = "1"
+		}
+	}
+
+	a.startWatchShow(copyItem, eps, ep, 0)
+}
+
+// PlayItemDirect resolves (if needed) and enters Watch Mode for an item (e.g., Hero Play or Subscribed Play Next).
+func (a *App) PlayItemDirect(item miruro.AnimeItem, ep string, startSec float64) {
+	if miruro.IsVirtualID(item.ID) {
+		if known := a.lookupMiruroID(item.AnilistID); known != "" {
+			item.ID = known
+		}
+	}
+	if ep == "" {
+		if h, ok := history.FindByShow(a.historyEntries.Peek(), item.ID, item.AnilistID); ok && h.Episode != "" {
+			if !miruro.IsVirtualID(item.ID) {
+				h.ID = item.ID
+			}
+			a.ResumeHistory(h)
+			return
+		}
+		ep = "1"
+	}
+	a.startWatchShow(item, nil, ep, startSec)
+}
+
+func (a *App) startWatchShow(item miruro.AnimeItem, knownEps []string, targetEp string, startSec float64) {
+	copyItem := item
+	a.currentAnime.Set(&copyItem)
+	a.selectedEp.Set(-1)
+	a.candidates.Set(nil)
+	a.variants.Set(nil)
+	a.activeCandidate.Set(0)
+	a.activeVariant.Set(0)
+	a.errorText.Set("")
+	a.page.Set(PageWatch)
+
+	if len(knownEps) > 0 && !miruro.IsVirtualID(copyItem.ID) {
+		a.episodes.Set(knownEps)
+		a.loadingEpisodes.Set(false)
+		epIdx := findEpIndex(knownEps, targetEp)
+		a.selectedEp.Set(epIdx)
+		ep := knownEps[epIdx]
+		a.loadingStream.Set(true)
+		a.statusText.Set(fmt.Sprintf("Loading %s Episode %s (%s)...", copyItem.Title, ep, a.mode.Peek().String()))
+		savedDur := 0.0
+		if h, ok := history.FindByShow(a.historyEntries.Peek(), copyItem.ID, copyItem.AnilistID); ok && h.Episode == ep {
+			savedDur = h.DurationSec
+		}
+		a.recordHistoryPlay(ep, startSec, savedDur)
+		a.updateWindowTitle()
+		a.fetchMedia(copyItem.ID, ep, a.mode.Peek(), startSec)
+		return
+	}
+
+	a.episodes.Set(nil)
+	a.loadingEpisodes.Set(true)
+	a.loadingStream.Set(true)
+	a.pendingResumeEp = targetEp
+	a.pendingResumePos = startSec
+	a.statusText.Set(fmt.Sprintf("Loading %s Episode %s...", copyItem.Title, targetEp))
+	a.updateWindowTitle()
+
+	if miruro.IsVirtualID(copyItem.ID) {
+		if a.noLoops {
+			return
+		}
+		gen := a.epGen.Add(1)
+		go func() {
+			resolved, ok := a.resolveMiruroShow(a.baseCtx, copyItem.AnilistID, copyItem.Title)
+			a.post(func() {
+				if a.epGen.Load() != gen {
+					return
+				}
+				if !ok {
+					a.loadingEpisodes.Set(false)
+					a.loadingStream.Set(false)
+					a.errorText.Set("Could not find this show on miruro.cx.")
+					return
+				}
+				copyItem.ID = resolved.ID
+				a.currentAnime.Set(&copyItem)
+				a.fetchEpisodes(copyItem.ID)
+			})
+		}()
+		return
+	}
+
+	a.fetchEpisodes(copyItem.ID)
+}
+
+// --- Subscriptions ---
+
+func (a *App) IsSubscribed(id, anilistID string) bool {
+	return subs.IsSubscribed(a.subscriptions.Get(), id, anilistID)
+}
+
+func (a *App) ToggleSubscribe(item miruro.AnimeItem) {
+	list := a.subscriptions.Peek()
+	if subs.IsSubscribed(list, item.ID, item.AnilistID) {
+		next := subs.Remove(list, item.ID, item.AnilistID)
+		a.subscriptions.Set(next)
+		a.saveSubsAsync()
+		a.toast("Removed " + truncateText(item.Title, 36) + " from Subscribed")
+		return
+	}
+
+	if miruro.IsVirtualID(item.ID) {
+		if known := a.lookupMiruroID(item.AnilistID); known != "" {
+			item.ID = known
+		}
+	}
+	sub := subs.FromAnimeItem(item, time.Now())
+	next := subs.Add(list, sub)
+	a.subscriptions.Set(next)
+	a.saveSubsAsync()
+	a.requestImage(sub.CoverURL, posterCacheDim)
+	a.toast("Subscribed to " + truncateText(item.Title, 36))
+
+	if !a.noLoops && miruro.ParseAnilistID(sub.AnilistID) > 0 {
+		a.RefreshSubscriptions(false)
+	}
+}
+
+func (a *App) Unsubscribe(id, anilistID, title string) {
+	next := subs.Remove(a.subscriptions.Peek(), id, anilistID)
+	a.subscriptions.Set(next)
+	a.saveSubsAsync()
+	if title != "" {
+		a.toast("Unsubscribed from " + truncateText(title, 36))
+	}
+}
+
+func (a *App) saveSubsAsync() {
+	if a.hooks.SaveSubs == nil {
+		return
+	}
+	list := append([]subs.Subscription(nil), a.subscriptions.Peek()...)
+	if a.noLoops {
+		_ = a.hooks.SaveSubs(list)
+		return
+	}
+	go func() {
+		_ = a.hooks.SaveSubs(list)
+	}()
+}
+
+// RefreshSubscriptions batch-queries AniList GraphQL for live airing schedules of all subscribed shows.
+func (a *App) RefreshSubscriptions(notifyDrops bool) {
+	list := a.subscriptions.Peek()
+	if len(list) == 0 {
+		return
+	}
+	ids := make([]int, 0, len(list))
+	for _, sub := range list {
+		if id := miruro.ParseAnilistID(sub.AnilistID); id > 0 {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 || a.noLoops {
+		return
+	}
+	a.refreshingSubs.Set(true)
+	go func() {
+		byID, err := a.al.FetchByIDs(a.baseCtx, ids)
+		a.post(func() {
+			a.refreshingSubs.Set(false)
+			if err != nil {
+				return
+			}
+			now := time.Now()
+			cur := append([]subs.Subscription(nil), a.subscriptions.Peek()...)
+			hist := a.historyEntries.Peek()
+			changed := false
+			var newlyDropped []string
+
+			for i := range cur {
+				alID := miruro.ParseAnilistID(cur[i].AnilistID)
+				if alID <= 0 {
+					continue
+				}
+				info, ok := byID[alID]
+				if !ok {
+					continue
+				}
+				updated, dropped := subs.MergeAiring(cur[i], info, now)
+				if updated != cur[i] {
+					cur[i] = updated
+					changed = true
+				}
+				a.requestImage(updated.CoverURL, posterCacheDim)
+				if notifyDrops && (dropped || (updated.LatestAiredEp > updated.LastNotifiedEp && updated.LastNotifiedEp > 0)) {
+					var hPtr *history.Entry
+					if h, found := history.FindByShow(hist, updated.ID, updated.AnilistID); found {
+						hPtr = &h
+					}
+					if subs.UnwatchedNewEpisodes(updated, hPtr, now) > 0 {
+						newlyDropped = append(newlyDropped, fmt.Sprintf("%s Ep %d", updated.Title, updated.LatestAiredEp))
+						cur[i].LastNotifiedEp = updated.LatestAiredEp
+						changed = true
+					}
+				}
+			}
+
+			if changed {
+				a.subscriptions.Set(cur)
+				a.saveSubsAsync()
+			}
+			if len(newlyDropped) == 1 {
+				a.toast("New episode ready: " + newlyDropped[0])
+			} else if len(newlyDropped) > 1 {
+				a.toast(fmt.Sprintf("%d subscribed shows have new episodes!", len(newlyDropped)))
+			}
+		})
+	}()
+}
+
+// TotalNewSubscribedEpisodes returns the total count of subscribed shows with unwatched newly aired episodes.
+func (a *App) TotalNewSubscribedEpisodes() int {
+	list := a.subscriptions.Get()
+	hist := a.historyEntries.Get()
+	now := time.Unix(a.clockTick.Get(), 0)
+	count := 0
+	for _, sub := range list {
+		var hPtr *history.Entry
+		if h, ok := history.FindByShow(hist, sub.ID, sub.AnilistID); ok {
+			hPtr = &h
+		}
+		if subs.UnwatchedNewEpisodes(sub, hPtr, now) > 0 {
+			count++
+		}
+	}
+	return count
+}
+
+// NewEpisodeSubs returns subscribed shows that currently have unwatched newly aired episodes.
+func (a *App) NewEpisodeSubs() []subs.Subscription {
+	list := a.subscriptions.Get()
+	hist := a.historyEntries.Get()
+	now := time.Unix(a.clockTick.Get(), 0)
+	var out []subs.Subscription
+	for _, sub := range list {
+		var hPtr *history.Entry
+		if h, ok := history.FindByShow(hist, sub.ID, sub.AnilistID); ok {
+			hPtr = &h
+		}
+		if subs.UnwatchedNewEpisodes(sub, hPtr, now) > 0 {
+			out = append(out, sub)
+		}
+	}
+	return out
+}
+
+// --- History Management ---
+
+func (a *App) RemoveHistoryItem(showID string) {
+	next := history.Remove(a.historyEntries.Peek(), showID)
+	a.historyEntries.Set(next)
+	a.saveHistoryAsync()
+}
+
+func (a *App) RequestClearHistory() {
+	if len(a.historyEntries.Peek()) == 0 {
+		return
+	}
+	a.confirmClearHistory.Set(true)
+}
+
+func (a *App) ClearAllHistory() {
+	a.historyEntries.Set(nil)
+	a.saveHistoryAsync()
+	a.toast("Watch history cleared")
+}
+
+// --- Image Prefetching ---
+
+func (a *App) requestImage(url string, maxDim int) {
+	if url == "" || a.noLoops {
+		return
+	}
+	if bmp := a.imgCache.Get(url, maxDim); bmp != nil {
+		k := imgcache.Key(url, maxDim)
+		if a.images.Peek()[k] == nil {
+			a.putImageSignal(k, bmp)
+		}
+		return
+	}
+	go func() {
+		bmp, ok, err := a.imgCache.LoadOrFetch(a.baseCtx, url, maxDim, imgcache.FetchFunc(a.fetch))
+		if err != nil || !ok || bmp == nil {
+			return
+		}
+		k := imgcache.Key(url, maxDim)
+		a.post(func() {
+			a.putImageSignal(k, bmp)
+		})
+	}()
+}
+
+func (a *App) putImageSignal(key string, bmp *ui.Bitmap) {
+	prev := a.images.Peek()
+	if prev[key] == bmp {
+		return
+	}
+	next := make(map[string]*ui.Bitmap, len(prev)+1)
+	for k, v := range prev {
+		next[k] = v
+	}
+	next[key] = bmp
+	a.images.Set(next)
+}
+
+func (a *App) imageFor(url string, maxDim int) *ui.Bitmap {
+	if url == "" {
+		return nil
+	}
+	return a.images.Get()[imgcache.Key(url, maxDim)]
+}
+
+func (a *App) prefetchItemImages(items []miruro.AnimeItem, limit int) {
+	n := min(len(items), limit)
+	for i := 0; i < n; i++ {
+		a.requestImage(items[i].CoverURL, posterCacheDim)
+	}
+}
+
+func (a *App) prefetchHistoryAndSubImages() {
+	for i, h := range a.historyEntries.Peek() {
+		if i >= 20 {
+			break
+		}
+		a.requestImage(h.CoverURL, posterCacheDim)
+		a.requestImage(h.BackdropURL, backdropCacheDim)
+	}
+	for i, sub := range a.subscriptions.Peek() {
+		if i >= 24 {
+			break
+		}
+		a.requestImage(sub.CoverURL, posterCacheDim)
+	}
+}
+
+// --- Playback, Video Rendering & Miruro Fetching ---
 
 func (a *App) setStageSize(w, h float32) {
 	if w <= 100 || h <= 80 {
@@ -373,7 +1272,7 @@ func (a *App) applyMpvStatus(st mpv.Status) {
 	if curAnime != nil && epIdx >= 0 && epIdx < len(eps) && st.FileLoaded && st.TimePos > 0 {
 		ep := eps[epIdx]
 		if int64(st.TimePos) != int64(prev.TimePos) || int64(st.Duration) != int64(prev.Duration) {
-			entries := a.historyEntries.Peek()
+			entries := append([]history.Entry(nil), a.historyEntries.Peek()...)
 			if history.UpdateProgress(entries, curAnime.ID, ep, st.TimePos, st.Duration) {
 				a.historyEntries.Set(entries)
 			}
@@ -443,32 +1342,36 @@ func (a *App) recordHistoryPlay(ep string, posSec, durSec float64) {
 	}
 	entry := history.Entry{
 		ID:          item.ID,
+		AnilistID:   item.AnilistID,
 		Title:       item.Title,
 		Format:      item.Format,
 		Year:        item.Year,
 		Score:       item.Score,
 		EpCount:     epCount,
 		CoverURL:    item.CoverURL,
+		BackdropURL: item.BackdropURL,
 		Episode:     ep,
 		PositionSec: posSec,
 		DurationSec: durSec,
 		Mode:        a.mode.Peek().String(),
+		UpdatedAt:   time.Now().Unix(),
 	}
 	next := history.Upsert(a.historyEntries.Peek(), entry)
 	a.historyEntries.Set(next)
 	a.saveHistoryAsync()
 }
 
-// --- User Actions (invoked on UI thread) ---
+// --- Search & Playback Actions ---
 
 func (a *App) SubmitSearch() {
 	q := strings.TrimSpace(a.searchQuery.Peek())
 	if q == "" {
 		return
 	}
+	a.detailOpen.Set(false)
+	a.page.Set(PageSearch)
 	a.loadingSearch.Set(true)
 	a.errorText.Set("")
-	a.tab.Set(TabResults)
 	a.statusText.Set(fmt.Sprintf("Searching %q...", q))
 
 	gen := a.searchGen.Add(1)
@@ -494,6 +1397,9 @@ func (a *App) SubmitSearch() {
 				return
 			}
 			items := miruro.ParseSearchResults(html)
+			for _, it := range items {
+				a.rememberIDMapping(it.AnilistID, it.ID)
+			}
 			a.results.Set(items)
 			if len(items) == 0 {
 				a.errorText.Set("No anime results found.")
@@ -501,8 +1407,8 @@ func (a *App) SubmitSearch() {
 				return
 			}
 			a.errorText.Set("")
-			a.statusText.Set(fmt.Sprintf("Found %d anime — select one to view episodes", len(items)))
-			a.fetchResultCovers(items)
+			a.statusText.Set(fmt.Sprintf("Found %d anime", len(items)))
+			a.prefetchItemImages(items, 24)
 		})
 	}()
 }
@@ -510,9 +1416,10 @@ func (a *App) SubmitSearch() {
 func (a *App) ClearSearch() {
 	a.searchQuery.Set("")
 	a.results.Set(nil)
-	a.tab.Set(TabResults)
 	a.errorText.Set("")
-	a.statusText.Set("Search for an anime or resume a recently played show")
+	if a.page.Peek() == PageSearch {
+		a.Navigate(a.lastBrowsePage)
+	}
 }
 
 func (a *App) SetMode(next PlayMode) {
@@ -520,6 +1427,9 @@ func (a *App) SetMode(next PlayMode) {
 		return
 	}
 	a.mode.Set(next)
+	if a.page.Peek() != PageWatch {
+		return
+	}
 	item := a.currentAnime.Peek()
 	epIdx := a.selectedEp.Peek()
 	eps := a.episodes.Peek()
@@ -538,37 +1448,10 @@ func (a *App) SetMode(next PlayMode) {
 	}
 }
 
-func (a *App) SelectAnime(item miruro.AnimeItem) {
-	copyItem := item
-	a.currentAnime.Set(&copyItem)
-	a.selectedEp.Set(-1)
-	a.episodes.Set(nil)
-	a.candidates.Set(nil)
-	a.variants.Set(nil)
-	a.activeCandidate.Set(0)
-	a.activeVariant.Set(0)
-	a.tab.Set(TabEpisodes)
-	a.loadingEpisodes.Set(true)
-	a.loadingStream.Set(false)
-	a.errorText.Set("")
-
-	if h, ok := history.Find(a.historyEntries.Peek(), item.ID); ok && h.Episode != "" {
-		a.mode.Set(PlayModeFromString(h.Mode))
-		a.pendingResumeEp = h.Episode
-		a.pendingResumePos = history.ResumeStartSec(h.PositionSec, h.DurationSec)
-		a.statusText.Set(fmt.Sprintf("Resuming %s Ep %s...", item.Title, h.Episode))
-	} else {
-		a.pendingResumeEp = ""
-		a.pendingResumePos = 0
-		a.statusText.Set(fmt.Sprintf("Loading episodes for %s...", item.Title))
-	}
-
-	a.updateWindowTitle()
-	a.fetchEpisodes(item.ID)
-}
-
+// ResumeHistory jumps straight into Watch Mode at the saved episode and timestamp.
 func (a *App) ResumeHistory(h history.Entry) {
 	item := h.ToAnimeItem()
+	a.detailOpen.Set(false)
 	a.currentAnime.Set(&item)
 	a.mode.Set(PlayModeFromString(h.Mode))
 	a.pendingResumeEp = h.Episode
@@ -579,11 +1462,11 @@ func (a *App) ResumeHistory(h history.Entry) {
 	a.variants.Set(nil)
 	a.activeCandidate.Set(0)
 	a.activeVariant.Set(0)
-	a.tab.Set(TabEpisodes)
 	a.loadingEpisodes.Set(true)
-	a.loadingStream.Set(false)
+	a.loadingStream.Set(true)
 	a.errorText.Set("")
 	a.statusText.Set(fmt.Sprintf("Resuming %s Ep %s...", h.Title, h.Episode))
+	a.page.Set(PageWatch)
 
 	a.updateWindowTitle()
 	a.fetchEpisodes(h.ID)
@@ -742,11 +1625,14 @@ func (a *App) ToggleSub() {
 	a.mpv.ToggleSub()
 }
 
-func (a *App) ToggleSidebar() {
-	a.sidebarOpen.Set(!a.sidebarOpen.Peek())
+func (a *App) ToggleDrawer() {
+	a.drawerOpen.Set(!a.drawerOpen.Peek())
 }
 
 func (a *App) ToggleFullscreen() {
+	if a.page.Peek() != PageWatch {
+		return
+	}
 	next := !a.fullscreen.Peek()
 	a.applyFullscreenState(next)
 	if a.hooks.SetFullScreen != nil {
@@ -777,13 +1663,12 @@ func (a *App) applyFullscreenState(fs bool) {
 	a.fullscreen.Set(fs)
 	a.hudVisible.Set(true)
 	if fs {
-		a.sidebarOpen.Set(false)
+		a.drawerOpen.Set(false)
 		if a.stageEl.Valid() {
 			a.stageEl.Focus()
 		}
 		a.resetHUDTimer()
 	} else {
-		a.sidebarOpen.Set(true)
 		a.cancelHUDTimer()
 	}
 }
@@ -817,13 +1702,6 @@ func (a *App) resetHUDTimer() {
 	})
 }
 
-func (a *App) FocusSearch() {
-	a.sidebarOpen.Set(true)
-	if a.searchInput.Valid() {
-		a.searchInput.Focus()
-	}
-}
-
 func (a *App) Quit() {
 	a.FlushLiveProgress()
 	a.mpv.Stop()
@@ -831,8 +1709,6 @@ func (a *App) Quit() {
 		a.hooks.Quit()
 	}
 }
-
-// --- Async Miruro Fetches ---
 
 func (a *App) fetchEpisodes(showID string) {
 	gen := a.epGen.Add(1)
@@ -847,6 +1723,7 @@ func (a *App) fetchEpisodes(showID string) {
 			}
 			a.loadingEpisodes.Set(false)
 			if err != nil || code < 200 || code >= 300 {
+				a.loadingStream.Set(false)
 				a.errorText.Set(fmt.Sprintf("Could not load episodes (HTTP %d).", code))
 				a.statusText.Set("Episode fetch failed")
 				return
@@ -855,6 +1732,7 @@ func (a *App) fetchEpisodes(showID string) {
 			eps := miruro.ParseEpisodes(html)
 			a.episodes.Set(eps)
 			if len(eps) == 0 {
+				a.loadingStream.Set(false)
 				a.errorText.Set("No episodes released yet.")
 				a.statusText.Set("No episodes")
 				return
@@ -895,6 +1773,7 @@ func (a *App) fetchEpisodes(showID string) {
 				return
 			}
 
+			a.loadingStream.Set(false)
 			a.errorText.Set("")
 			a.statusText.Set(fmt.Sprintf("Loaded %d episodes — pick an episode to watch", len(eps)))
 		})
@@ -947,14 +1826,13 @@ func (a *App) startCandidate(idx int, startSec float64, gen uint64) {
 
 	if !cand.IsHLS {
 		st := miruro.PlayableStream{
-			Label:    cand.Quality,
-			Server:   cand.Server,
-			URL:      cand.URL,
-			Referer:  cand.Referer,
-			Origin:   cand.Origin,
-			IsHLS:    false,
-			AudioURL: "",
-			SubURL:   cand.SubURL,
+			Label:   cand.Quality,
+			Server:  cand.Server,
+			URL:     cand.URL,
+			Referer: cand.Referer,
+			Origin:  cand.Origin,
+			IsHLS:   false,
+			SubURL:  cand.SubURL,
 		}
 		a.variants.Set([]miruro.PlayableStream{st})
 		a.activeVariant.Set(0)
@@ -1023,51 +1901,6 @@ func (a *App) playStream(st miruro.PlayableStream, startSec float64) {
 	}
 }
 
-func (a *App) fetchCoverURL(url string) {
-	if url == "" || a.noLoops {
-		return
-	}
-	if _, loaded := a.coverLoading.LoadOrStore(url, struct{}{}); loaded {
-		return
-	}
-	go func() {
-		body, code, err := a.fetch(a.baseCtx, url, "", "")
-		if err != nil || code < 200 || code >= 300 || len(body) == 0 {
-			a.coverLoading.Delete(url)
-			return
-		}
-		bmp, err := ui.DecodeBitmapScaled(body, 220)
-		if err != nil || bmp == nil {
-			a.coverLoading.Delete(url)
-			return
-		}
-		a.post(func() {
-			prev := a.covers.Peek()
-			next := make(map[string]*ui.Bitmap, len(prev)+1)
-			for k, v := range prev {
-				next[k] = v
-			}
-			next[url] = bmp
-			a.covers.Set(next)
-		})
-	}()
-}
-
-func (a *App) fetchResultCovers(items []miruro.AnimeItem) {
-	limit := min(len(items), 12)
-	for i := 0; i < limit; i++ {
-		a.fetchCoverURL(items[i].CoverURL)
-	}
-}
-
-func (a *App) fetchHistoryCovers() {
-	entries := a.historyEntries.Peek()
-	limit := min(len(entries), 12)
-	for i := 0; i < limit; i++ {
-		a.fetchCoverURL(entries[i].CoverURL)
-	}
-}
-
 func (a *App) updateWindowTitle() {
 	if a.hooks.SetTitle != nil {
 		a.hooks.SetTitle(a.mediaWindowTitle())
@@ -1075,22 +1908,24 @@ func (a *App) updateWindowTitle() {
 }
 
 func (a *App) mediaWindowTitle() string {
-	cur := a.currentAnime.Peek()
-	epIdx := a.selectedEp.Peek()
-	eps := a.episodes.Peek()
-	title := ""
-	if cur != nil {
-		title = cur.Title
-	}
-	ep := ""
-	if epIdx >= 0 && epIdx < len(eps) {
-		ep = eps[epIdx]
-	}
-	if title != "" && ep != "" {
-		return fmt.Sprintf("%s — Episode %s", title, ep)
-	}
-	if title != "" {
-		return title
+	if a.page.Peek() == PageWatch {
+		cur := a.currentAnime.Peek()
+		epIdx := a.selectedEp.Peek()
+		eps := a.episodes.Peek()
+		title := ""
+		if cur != nil {
+			title = cur.Title
+		}
+		ep := ""
+		if epIdx >= 0 && epIdx < len(eps) {
+			ep = eps[epIdx]
+		}
+		if title != "" && ep != "" {
+			return fmt.Sprintf("%s — Episode %s", title, ep)
+		}
+		if title != "" {
+			return title
+		}
 	}
 	return "Anime Watcher"
 }
@@ -1119,6 +1954,22 @@ func (a *App) playerBadge() string {
 		return "Loading video..."
 	}
 	return "Idle"
+}
+
+// SortedUpcomingSubs returns subscribed shows with an upcoming airing timestamp sorted soonest-first.
+func (a *App) SortedUpcomingSubs() []subs.Subscription {
+	list := a.subscriptions.Get()
+	now := time.Unix(a.clockTick.Get(), 0).Unix()
+	var out []subs.Subscription
+	for _, sub := range list {
+		if sub.NextAiringAt > now {
+			out = append(out, sub)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].NextAiringAt < out[j].NextAiringAt
+	})
+	return out
 }
 
 func findEpIndex(episodes []string, target string) int {
@@ -1165,4 +2016,17 @@ func monogramOf(s string) string {
 		return strings.ToUpper(string(ch))
 	}
 	return "A"
+}
+
+func statusDisplay(status string) string {
+	switch status {
+	case "RELEASING":
+		return "Airing"
+	case "FINISHED":
+		return "Completed"
+	case "NOT_YET_RELEASED":
+		return "Upcoming"
+	default:
+		return status
+	}
 }

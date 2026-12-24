@@ -13,22 +13,27 @@ import (
 	"unicode/utf8"
 )
 
-// AnimeItem represents one anime search result parsed from miruro.cx.
+// AnimeItem represents one anime search result or catalog item parsed from miruro.cx or AniList.
 type AnimeItem struct {
-	ID          string
-	AnilistID   string
-	MalID       string
-	Title       string
-	Romaji      string
-	Format      string
-	Status      string
-	Year        uint64
-	Score       uint64
-	EpCount     uint64
-	SubCount    uint64
-	DubCount    uint64
-	Description string
-	CoverURL    string
+	ID           string
+	AnilistID    string
+	MalID        string
+	Title        string
+	Romaji       string
+	Format       string
+	Status       string
+	Year         uint64
+	Score        uint64
+	EpCount      uint64
+	SubCount     uint64
+	DubCount     uint64
+	Description  string
+	CoverURL     string
+	BackdropURL  string
+	LogoURL      string
+	Genres       []string
+	NextAiringEp uint64
+	NextAiringAt int64
 }
 
 // StreamCandidate is one raw server stream extracted from a miruro.cx watch page.
