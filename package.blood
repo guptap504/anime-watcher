@@ -1,0 +1,21 @@
+Package {
+    name: "aniwatch"
+    entry: "aniwatch.main"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "image", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "ani_mpv_*"
+            "ani_mac_*"
+            "ani_player_*"
+            "ani_fetch_*"
+        ]
+        macos: Link {
+            c_sources: ["csrc/native_bridge.c"]
+            libs: ["pthread"]
+            frameworks: ["CoreGraphics"]
+        }
+    }
+}

@@ -1,0 +1,733 @@
+namespace aniwatch
+
+/// One anime search result parsed from miruro.cx.
+@derive(Eq)
+pub struct AnimeItem {
+    pub id: str
+    pub anilist_id: str = ""
+    pub mal_id: str = ""
+    pub title: str
+    pub romaji: str = ""
+    pub format: str = ""
+    pub status: str = ""
+    pub year: u64 = 0u64
+    pub score: u64 = 0u64
+    pub ep_count: u64 = 0u64
+    pub sub_count: u64 = 0u64
+    pub dub_count: u64 = 0u64
+    pub description: str = ""
+    pub cover_url: str = ""
+}
+
+/// One raw server stream candidate extracted from a miruro.cx watch page.
+@derive(Eq)
+pub struct StreamCandidate {
+    pub provider: str
+    pub server: str
+    pub url: str
+    pub referer: str
+    pub origin: str
+    pub is_hls: bool
+    pub quality: str
+    pub sub_url: str
+}
+
+/// One resolved playable stream variant (after optional HLS master playlist parsing).
+@derive(Eq)
+pub struct PlayableStream {
+    pub label: str
+    pub height: u64
+    pub server: str
+    pub url: str
+    pub referer: str
+    pub origin: str
+    pub is_hls: bool
+    pub audio_url: str
+    pub sub_url: str
+}
+
+/// Parsed HLS master playlist variants + optional separate audio stream URL.
+@derive(Eq)
+pub struct M3u8Variant {
+    pub label: str
+    pub height: u64
+    pub url: str
+}
+
+@derive(Eq)
+pub struct M3u8Parsed {
+    pub variants: Vec<M3u8Variant>
+    pub audio_url: str
+}
+
+/// Percent-encodes a query string for miruro.cx `/search?q=...`.
+pub fn url_encode_query(q: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < q.len() {
+        let ch = q.byte(i)
+        let safe = (ch >= 'a' && ch <= 'z')
+            || (ch >= 'A' && ch <= 'Z')
+            || (ch >= '0' && ch <= '9')
+            || ch == '-' || ch == '_' || ch == '.' || ch == '~'
+        if safe {
+            b.push_byte(ch)
+        } else if ch == ' ' {
+            b.push_byte('+')
+        } else {
+            b.push_byte('%')
+            b.push_byte(hex.byte((ch >> 4u8).to_u64() & 15u64))
+            b.push_byte(hex.byte((ch & 15u8).to_u64()))
+        }
+        i += 1u64
+    }
+    b.to_str() ?? ""
+}
+
+/// Builds the miruro.cx search URL for `query`.
+pub fn search_url(query: str) -> str {
+    "https://miruro.cx/search?q=${url_encode_query(query.trim())}"
+}
+
+/// Builds the miruro.cx watch URL for `show_id` and episode `ep`.
+pub fn watch_url(show_id: str, ep: str) -> str {
+    "https://miruro.cx/watch/$show_id/x?ep=$ep"
+}
+
+/// Returns a slice copy `s[start..end]` safely clamped to valid UTF-8 boundaries.
+priv fn slice_str(s: str, start: u64, end: u64) -> str {
+    let n = s.len()
+    if start >= n || start >= end { return "" }
+    let e = if end > n { n } else { end }
+    let a = s.floor_char_boundary(start)
+    let b = s.floor_char_boundary(e)
+    if a >= b { return "" }
+    s[a..b].clone()
+}
+
+/// Finds `needle` inside `s` starting at byte offset `from`, returning `.None` if absent.
+priv fn find_opt(s: str, needle: str, from: u64) -> Option<u64> {
+    if from > s.len() || needle.is_empty() { return .None }
+    try { .Some(s.find_from(needle, from)?) } catch { NotFound { .. } => .None }
+}
+
+/// Unescapes a JS double-quoted string starting at `quote_pos + 1`, returning `(decoded, next_pos_after_closing_quote)`.
+priv fn parse_js_string(s: str, after_open_quote: u64) -> (str, u64) {
+    let out = std.bytes.Bytes.new()
+    let i = after_open_quote
+    let n = s.len()
+    while i < n {
+        let ch = s.byte(i)
+        if ch == '"' {
+            let text = out.to_str() ?? ""
+            return (text, i + 1u64)
+        }
+        if ch == '\\' && i + 1u64 < n {
+            let nx = s.byte(i + 1u64)
+            if nx == 'n' {
+                out.push_byte('\n')
+                i += 2u64
+            } else if nx == 'r' {
+                i += 2u64
+            } else if nx == 't' {
+                out.push_byte(' ')
+                i += 2u64
+            } else if nx == '"' || nx == '\\' || nx == '/' {
+                out.push_byte(nx)
+                i += 2u64
+            } else if nx == 'u' && i + 5u64 < n {
+                let code = parse_hex4(s, i + 2u64)
+                push_utf8_codepoint(mut out, code)
+                i += 6u64
+            } else {
+                out.push_byte(nx)
+                i += 2u64
+            }
+        } else {
+            out.push_byte(ch)
+            i += 1u64
+        }
+    }
+    let text = out.to_str() ?? ""
+    (text, n)
+}
+
+priv fn hex_val(ch: u8) -> u32 {
+    if ch >= '0' && ch <= '9' { return (ch - '0').to_u32() }
+    if ch >= 'a' && ch <= 'f' { return (ch - 'a').to_u32() + 10u32 }
+    if ch >= 'A' && ch <= 'F' { return (ch - 'A').to_u32() + 10u32 }
+    0u32
+}
+
+priv fn parse_hex4(s: str, pos: u64) -> u32 {
+    (hex_val(s.byte(pos)) << 12u32)
+        | (hex_val(s.byte(pos + 1u64)) << 8u32)
+        | (hex_val(s.byte(pos + 2u64)) << 4u32)
+        | hex_val(s.byte(pos + 3u64))
+}
+
+priv fn push_utf8_codepoint(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+/// Extracts the value of a JS string field `key:"..."` inside `chunk`.
+priv fn extract_js_str(chunk: str, key: str) -> str {
+    let pat = "$key:\""
+    let .Some(idx) = find_opt(chunk, pat, 0u64) else { return "" }
+    let (val, _) = parse_js_string(chunk, idx + pat.len())
+    val
+}
+
+/// Extracts the first string element of a JS array field `key:["..."]` inside `chunk`.
+priv fn extract_js_first_arr_str(chunk: str, key: str) -> str {
+    let pat = "$key:[\""
+    let .Some(idx) = find_opt(chunk, pat, 0u64) else { return "" }
+    let (val, _) = parse_js_string(chunk, idx + pat.len())
+    val
+}
+
+/// Extracts a JS non-negative integer field `key:123` inside `chunk`.
+priv fn extract_js_u64(chunk: str, key: str) -> u64 {
+    let pat = "$key:"
+    let .Some(idx) = find_opt(chunk, pat, 0u64) else { return 0u64 }
+    let i = idx + pat.len()
+    let acc: u64 = 0u64
+    let any = false
+    while i < chunk.len() {
+        let ch = chunk.byte(i)
+        if ch >= '0' && ch <= '9' {
+            acc = acc * 10u64 + (ch - '0').to_u64()
+            any = true
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    if any { acc } else { 0u64 }
+}
+
+/// Extracts a balanced `{ ... }` block starting immediately after `key:{`.
+priv fn extract_js_brace_block(chunk: str, key: str) -> str {
+    let pat = "$key:{"
+    let .Some(idx) = find_opt(chunk, pat, 0u64) else { return "" }
+    let start = idx + pat.len()
+    let depth: u64 = 1u64
+    let in_str = false
+    let i = start
+    let n = chunk.len()
+    while i < n && depth > 0u64 {
+        let ch = chunk.byte(i)
+        if in_str {
+            if ch == '\\' && i + 1u64 < n {
+                i += 2u64
+                continue
+            }
+            if ch == '"' { in_str = false }
+        } else {
+            if ch == '"' {
+                in_str = true
+            } else if ch == '{' {
+                depth += 1u64
+            } else if ch == '}' {
+                depth -= 1u64
+                if depth == 0u64 {
+                    return slice_str(chunk, start, i)
+                }
+            }
+        }
+        i += 1u64
+    }
+    slice_str(chunk, start, n)
+}
+
+/// Extracts a balanced `[ ... ]` block starting immediately after `key:[`.
+priv fn extract_js_bracket_block(chunk: str, key: str) -> str {
+    let pat = "$key:["
+    let .Some(idx) = find_opt(chunk, pat, 0u64) else { return "" }
+    let start = idx + pat.len()
+    let depth: u64 = 1u64
+    let in_str = false
+    let i = start
+    let n = chunk.len()
+    while i < n && depth > 0u64 {
+        let ch = chunk.byte(i)
+        if in_str {
+            if ch == '\\' && i + 1u64 < n {
+                i += 2u64
+                continue
+            }
+            if ch == '"' { in_str = false }
+        } else {
+            if ch == '"' {
+                in_str = true
+            } else if ch == '[' {
+                depth += 1u64
+            } else if ch == ']' {
+                depth -= 1u64
+                if depth == 0u64 {
+                    return slice_str(chunk, start, i)
+                }
+            }
+        }
+        i += 1u64
+    }
+    slice_str(chunk, start, n)
+}
+
+/// Parses anime items from a miruro.cx `/search?q=...` HTML page.
+pub fn parse_search_results(html: str) -> Vec<AnimeItem> {
+    let out: Vec<AnimeItem> = []
+    let items_block = extract_js_bracket_block(html, "items")
+    if items_block.is_empty() { return out }
+
+    let needle = "{id:\""
+    let pos: u64 = 0u64
+    loop {
+        let .Some(start) = find_opt(items_block, needle, pos) else { break }
+        let next_pos = match find_opt(items_block, "},{id:\"", start + needle.len()) {
+            .Some(nx) => nx + 1u64
+            .None => items_block.len()
+        }
+        let chunk = slice_str(items_block, start, next_pos)
+        let id = extract_js_str(chunk, "id")
+        if !id.is_empty() {
+            let ext = extract_js_brace_block(chunk, "external_ids")
+            let title_blk = extract_js_brace_block(chunk, "title")
+            let counts_blk = extract_js_brace_block(chunk, "episode_counts")
+            let english = extract_js_str(title_blk, "english")
+            let romaji = extract_js_str(title_blk, "romaji")
+            let display_title = if !english.is_empty() { english } else { romaji.clone() }
+            if !display_title.is_empty() {
+                let desc = clean_description(extract_js_str(chunk, "description"))
+                out.push(AnimeItem {
+                    id
+                    anilist_id: extract_js_first_arr_str(ext, "anilist")
+                    mal_id: extract_js_first_arr_str(ext, "mal")
+                    title: display_title
+                    romaji
+                    format: extract_js_str(chunk, "format")
+                    status: extract_js_str(chunk, "status")
+                    year: extract_js_u64(chunk, "season_year")
+                    score: extract_js_u64(chunk, "average_score")
+                    ep_count: extract_js_u64(chunk, "episode_count")
+                    sub_count: extract_js_u64(counts_blk, "sub")
+                    dub_count: extract_js_u64(counts_blk, "dub")
+                    description: desc
+                    cover_url: extract_js_str(chunk, "cover_url")
+                })
+            }
+        }
+        if next_pos >= items_block.len() { break }
+        pos = next_pos
+    }
+    out
+}
+
+/// Strips HTML tags like `<br>` / `<i>` and collapses whitespace in descriptions.
+priv fn clean_description(raw: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let in_tag = false
+    let prev_space = false
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let ch = raw.byte(i)
+        if ch == '<' {
+            in_tag = true
+            i += 1u64
+            continue
+        }
+        if ch == '>' {
+            in_tag = false
+            if !prev_space && !b.is_empty() {
+                b.push_byte(' ')
+                prev_space = true
+            }
+            i += 1u64
+            continue
+        }
+        if !in_tag {
+            if ch == '\n' || ch == '\r' || ch == '\t' || ch == ' ' {
+                if !prev_space && !b.is_empty() {
+                    b.push_byte(' ')
+                    prev_space = true
+                }
+            } else {
+                b.push_byte(ch)
+                prev_space = false
+            }
+        }
+        i += 1u64
+    }
+    let s = b.to_str() ?? ""
+    s.trim()
+}
+
+/// Compares two episode number strings numerically (`"2"` < `"10"`, `"12"` < `"12.5"`).
+pub fn compare_ep_str(a: str, b: str) -> Ordering {
+    let (ai, af) = split_ep_num(a)
+    let (bi, bf) = split_ep_num(b)
+    if ai < bi { return .Less }
+    if ai > bi { return .Greater }
+    if af < bf { return .Less }
+    if af > bf { return .Greater }
+    .Equal
+}
+
+priv fn split_ep_num(s: str) -> (u64, u64) {
+    let whole: u64 = 0u64
+    let frac: u64 = 0u64
+    let frac_scale: u64 = 10000u64
+    let after_dot = false
+    let i: u64 = 0u64
+    while i < s.len() {
+        let ch = s.byte(i)
+        if ch == '.' {
+            after_dot = true
+        } else if ch >= '0' && ch <= '9' {
+            let d = (ch - '0').to_u64()
+            if !after_dot {
+                whole = whole * 10u64 + d
+            } else if frac_scale > 1u64 {
+                frac_scale = frac_scale / 10u64
+                frac = frac + d * frac_scale
+            }
+        }
+        i += 1u64
+    }
+    (whole, frac)
+}
+
+/// Parses and numerically sorts unique episode numbers from a miruro.cx watch HTML page.
+pub fn parse_episodes(html: str) -> Vec<str> {
+    let seen = Set.new<str>()
+    let eps: Vec<str> = []
+    let n = html.len()
+    let pos: u64 = 0u64
+    loop {
+        let .Some(idx) = find_opt(html, "number", pos) else { break }
+        if idx > 0u64 && idx + 7u64 < n {
+            let prev = html.byte(idx - 1u64)
+            let sep = html.byte(idx + 6u64)
+            let valid_prefix = (prev == ',' || prev == '{' || prev == ';') && sep == ':'
+            let valid_assign = prev == '.' && sep == '='
+            if valid_prefix || valid_assign {
+                let d0 = idx + 7u64
+                if html.byte(d0) >= '0' && html.byte(d0) <= '9' {
+                    let j = d0
+                    let seen_dot = false
+                    while j < n {
+                        let ch = html.byte(j)
+                        if ch >= '0' && ch <= '9' {
+                            j += 1u64
+                        } else if ch == '.' && !seen_dot && j + 1u64 < n && html.byte(j + 1u64) >= '0' && html.byte(j + 1u64) <= '9' {
+                            seen_dot = true
+                            j += 1u64
+                        } else {
+                            break
+                        }
+                    }
+                    let num_s = slice_str(html, d0, j)
+                    if !num_s.is_empty() && !seen.contains(num_s) {
+                        seen.insert(num_s.clone())
+                        eps.push(move num_s)
+                    }
+                    pos = j
+                    continue
+                }
+            }
+        }
+        pos = idx + 6u64
+    }
+    eps.sort_by { a, b => compare_ep_str(a, b) }
+    eps
+}
+
+/// Derives `https://host` origin from a referer URL.
+pub fn origin_from_url(url: str) -> str {
+    let .Some(scheme_end) = find_opt(url, "://", 0u64) else { return "" }
+    let host_start = scheme_end + 3u64
+    match find_opt(url, "/", host_start) {
+        .Some(slash) => slice_str(url, 0u64, slash)
+        .None => url.clone()
+    }
+}
+
+/// Checks if a subtitle chunk describes an English subtitle track.
+priv fn is_english_sub_entry(entry: str) -> bool {
+    let lang = extract_js_str(entry, "language")
+    let label = extract_js_str(entry, "label")
+    lang == "en"
+        || lang == "eng"
+        || lang.starts_with("en-")
+        || lang == "English"
+        || lang == "english"
+        || label.starts_with("English")
+        || label.starts_with("english")
+}
+
+/// Finds the best English subtitle `file:"..."` URL in a provider chunk (inline or hoisted).
+priv fn find_english_subtitle(prov: str, hoisted: str) -> str {
+    // 1. Check inline subtitle array `subtitles:[...]`
+    let inline = extract_js_bracket_block(prov, "subtitles")
+    let best = ""
+    if !inline.is_empty() {
+        let pos: u64 = 0u64
+        loop {
+            let .Some(s0) = find_opt(inline, "{", pos) else { break }
+            let .Some(s1) = find_opt(inline, "}", s0) else { break }
+            let entry = slice_str(inline, s0, s1 + 1u64)
+            if is_english_sub_entry(entry) {
+                let file = extract_js_str(entry, "file")
+                if !file.is_empty() {
+                    if best.is_empty() || entry.contains("default:true") {
+                        best = file
+                    }
+                }
+            }
+            pos = s1 + 1u64
+        }
+    }
+    if !best.is_empty() { return best }
+
+    // 2. Check hoisted variable `subtitles:<var>`
+    let .Some(sub_pos) = find_opt(prov, "subtitles:", 0u64) else { return "" }
+    let vstart = sub_pos + 10u64
+    if vstart >= prov.len() { return "" }
+    let first_ch = prov.byte(vstart)
+    if !(first_ch >= 'a' && first_ch <= 'z') { return "" }
+    let vend = vstart
+    while vend < prov.len() {
+        let ch = prov.byte(vend)
+        if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' {
+            vend += 1u64
+        } else {
+            break
+        }
+    }
+    let var_name = slice_str(prov, vstart, vend)
+    if var_name.is_empty() || var_name == "null" { return "" }
+
+    let pat = "$var_name["
+    let hpos: u64 = 0u64
+    loop {
+        let .Some(hit) = find_opt(hoisted, pat, hpos) else { break }
+        let .Some(eq_brace) = find_opt(hoisted, "]={", hit) else { break }
+        let .Some(end_brace) = find_opt(hoisted, "}", eq_brace + 3u64) else { break }
+        let entry = slice_str(hoisted, eq_brace + 2u64, end_brace + 1u64)
+        if is_english_sub_entry(entry) {
+            let file = extract_js_str(entry, "file")
+            if !file.is_empty() {
+                if best.is_empty() || entry.contains("default:true") {
+                    best = file
+                }
+            }
+        }
+        hpos = end_brace + 1u64
+    }
+    best
+}
+
+/// Parses stream candidates from a miruro.cx watch HTML page for `mode` (`"sub"` or `"dub"`).
+pub fn parse_media_tracks(html: str, mode: str) -> Vec<StreamCandidate> {
+    let .Some(tracks_idx) = find_opt(html, "tracks:[", 0u64) else { return [] }
+    let hoisted_start = if tracks_idx > 32768u64 { tracks_idx - 32768u64 } else { 0u64 }
+    let hoisted = slice_str(html, hoisted_start, tracks_idx)
+    let tracks_block = extract_js_bracket_block(slice_str(html, tracks_idx, html.len()), "tracks")
+    if tracks_block.is_empty() { return [] }
+
+    let wanted: Vec<str> = if mode == "dub" { ["dub"] } else { ["ssub", "sub"] }
+    for kind in wanted {
+        let track_pat = "{track:\"$kind\""
+        let .Some(t_start) = find_opt(tracks_block, track_pat, 0u64) else { continue }
+        let t_end = match find_opt(tracks_block, "{track:\"", t_start + track_pat.len()) {
+            .Some(nx) => nx
+            .None => tracks_block.len()
+        }
+        let track_chunk = slice_str(tracks_block, t_start, t_end)
+        let found = parse_providers_in_track(track_chunk, hoisted)
+        if !found.is_empty() { return found }
+    }
+    []
+}
+
+priv fn parse_providers_in_track(track_chunk: str, hoisted: str) -> Vec<StreamCandidate> {
+    let out: Vec<StreamCandidate> = []
+    let p_needle = "{provider:\""
+    let p_pos: u64 = 0u64
+    loop {
+        let .Some(p_start) = find_opt(track_chunk, p_needle, p_pos) else { break }
+        let p_end = match find_opt(track_chunk, p_needle, p_start + p_needle.len()) {
+            .Some(nx) => nx
+            .None => track_chunk.len()
+        }
+        let prov = slice_str(track_chunk, p_start, p_end)
+        let provider_name = extract_js_str(prov, "provider")
+        let sub_url = find_english_subtitle(prov, hoisted)
+
+        let s_needle = "{server:\""
+        let s_pos: u64 = 0u64
+        loop {
+            let .Some(s_start) = find_opt(prov, s_needle, s_pos) else { break }
+            let s_end = match find_opt(prov, s_needle, s_start + s_needle.len()) {
+                .Some(nx) => nx
+                .None => prov.len()
+            }
+            let srv = slice_str(prov, s_start, s_end)
+            let server_name = extract_js_str(srv, "server")
+            let referer = extract_js_str(srv, "Referer")
+            let origin_raw = extract_js_str(srv, "Origin")
+            let origin = if !origin_raw.is_empty() { origin_raw } else { origin_from_url(referer) }
+            let streams_blk = extract_js_bracket_block(srv, "streams")
+            let u_needle = "{url:\""
+            let u_pos: u64 = 0u64
+            loop {
+                let .Some(u_start) = find_opt(streams_blk, u_needle, u_pos) else { break }
+                let u_end = match find_opt(streams_blk, u_needle, u_start + u_needle.len()) {
+                    .Some(nx) => nx
+                    .None => streams_blk.len()
+                }
+                let st = slice_str(streams_blk, u_start, u_end)
+                let url = extract_js_str(st, "url")
+                if !url.is_empty() {
+                    let fmt = extract_js_str(st, "format")
+                    let qual = extract_js_str(st, "quality")
+                    out.push(StreamCandidate {
+                        provider: provider_name.clone()
+                        server: server_name.clone()
+                        url
+                        referer: referer.clone()
+                        origin: origin.clone()
+                        is_hls: fmt.contains("hls") || url.contains(".m3u8")
+                        quality: if !qual.is_empty() { qual } else { "Auto" }
+                        sub_url: sub_url.clone()
+                    })
+                }
+                if u_end >= streams_blk.len() { break }
+                u_pos = u_end
+            }
+            if s_end >= prov.len() { break }
+            s_pos = s_end
+        }
+        if p_end >= track_chunk.len() { break }
+        p_pos = p_end
+    }
+    out
+}
+
+/// Resolves a possibly-relative URI from an `.m3u8` playlist against `base_url`.
+pub fn resolve_m3u8_url(uri: str, base_url: str) -> str {
+    let trimmed = uri.trim()
+    if trimmed.is_empty() { return "" }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return trimmed
+    }
+    if trimmed.starts_with("//") {
+        return "https:$trimmed"
+    }
+    let clean_base = match find_opt(base_url, "?", 0u64) {
+        .Some(q) => slice_str(base_url, 0u64, q)
+        .None => base_url.clone()
+    }
+    if trimmed.starts_with("/") {
+        let orig = origin_from_url(clean_base)
+        return "$orig$trimmed"
+    }
+    let last_slash: u64 = 0u64
+    let i: u64 = 0u64
+    while i < clean_base.len() {
+        if clean_base.byte(i) == '/' { last_slash = i }
+        i += 1u64
+    }
+    let dir = slice_str(clean_base, 0u64, last_slash + 1u64)
+    "$dir$trimmed"
+}
+
+/// Parses an HLS `.m3u8` playlist into quality variants (sorted highest first) + optional separate audio URL.
+pub fn parse_m3u8(playlist: str, base_url: str) -> M3u8Parsed {
+    if !playlist.contains("#EXTM3U") {
+        return M3u8Parsed { variants: [], audio_url: "" }
+    }
+    let raw_lines = playlist.lines()
+    let audio_url = ""
+    let audio_is_default = false
+    let variants: Vec<M3u8Variant> = []
+
+    let i: u64 = 0u64
+    while i < raw_lines.len() {
+        let line = raw_lines[i].trim()
+        if line.starts_with("#EXT-X-MEDIA:") && line.contains("TYPE=AUDIO") {
+            let is_def = line.contains("DEFAULT=YES")
+            if audio_url.is_empty() || (is_def && !audio_is_default) {
+                let uri = extract_attr_quoted(line, "URI=")
+                if !uri.is_empty() {
+                    audio_url = resolve_m3u8_url(uri, base_url)
+                    audio_is_default = is_def
+                }
+            }
+        } else if line.starts_with("#EXT-X-STREAM-INF:") {
+            let height = parse_resolution_height(line)
+            let label = if height > 0u64 { "${height}p" } else { "Auto" }
+            let j = i + 1u64
+            while j < raw_lines.len() {
+                let next_l = raw_lines[j].trim()
+                if !next_l.is_empty() && !next_l.starts_with("#") {
+                    variants.push(M3u8Variant {
+                        label
+                        height
+                        url: resolve_m3u8_url(next_l, base_url)
+                    })
+                    i = j
+                    break
+                }
+                j += 1u64
+            }
+        }
+        i += 1u64
+    }
+
+    if variants.is_empty() {
+        variants.push(M3u8Variant { label: "Auto", height: 0u64, url: base_url.clone() })
+    } else {
+        variants.sort_by { a, b =>
+            if a.height > b.height { .Less }
+            else if a.height < b.height { .Greater }
+            else { .Equal }
+        }
+    }
+    M3u8Parsed { variants, audio_url }
+}
+
+priv fn extract_attr_quoted(line: str, key_eq: str) -> str {
+    let pat = "$key_eq\""
+    let .Some(idx) = find_opt(line, pat, 0u64) else { return "" }
+    let start = idx + pat.len()
+    let .Some(end) = find_opt(line, "\"", start) else { return "" }
+    slice_str(line, start, end)
+}
+
+priv fn parse_resolution_height(line: str) -> u64 {
+    let .Some(idx) = find_opt(line, "RESOLUTION=", 0u64) else { return 0u64 }
+    let .Some(x_idx) = find_opt(line, "x", idx + 11u64) else { return 0u64 }
+    let i = x_idx + 1u64
+    let acc: u64 = 0u64
+    while i < line.len() {
+        let ch = line.byte(i)
+        if ch >= '0' && ch <= '9' {
+            acc = acc * 10u64 + (ch - '0').to_u64()
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    acc
+}

@@ -1,0 +1,1209 @@
+namespace aniwatch
+
+pub const DEFAULT_WIN_W: f32 = 1280.0
+pub const DEFAULT_WIN_H: f32 = 800.0
+pub const SIDEBAR_W: f32 = 340.0
+
+@derive(Copy, Eq)
+pub enum SidebarTab {
+    Results
+    Episodes
+}
+
+@derive(Copy, Eq)
+pub enum PlayMode {
+    Sub
+    Dub
+}
+
+pub fn PlayMode.as_str(m: PlayMode) -> str {
+    match m {
+        .Sub => "sub"
+        .Dub => "dub"
+    }
+}
+
+pub fn play_mode_from_str(s: str) -> PlayMode {
+    if s == "dub" { .Dub } else { .Sub }
+}
+
+pub enum AppAction {
+    Search { query: str }
+    FetchEpisodes { show_id: str }
+    FetchMedia { show_id: str, ep: str, mode: PlayMode, start_sec: f64 }
+    FetchM3u8 { candidate_idx: u64, start_sec: f64 }
+    FetchCovers
+    FetchHistoryCovers
+    SaveHistory
+    PlayStream { stream: PlayableStream, start_sec: f64 }
+    OpenInIina { stream: PlayableStream, title: str, start_sec: f64 }
+    MpvTogglePause
+    MpvSetPause { paused: bool }
+    MpvSeekAbs { seconds: f64 }
+    MpvSeekRel { delta: f64 }
+    MpvSetVolume { vol: f64 }
+    MpvToggleMute
+    MpvToggleSub
+    MpvStop
+}
+
+pub enum Msg {
+    SearchEdit { change: ui.FieldChange }
+    SubmitSearch
+    ClearSearch
+    SetMode { idx: u64 }
+    SetTab { tab: SidebarTab }
+    ToggleSidebar
+    SelectAnime { idx: u64 }
+    ResumeHistory { idx: u64 }
+    SelectEpisode { idx: u64 }
+    PrevEpisode
+    NextEpisode
+    SelectVariant { idx: u64 }
+    NextServer
+    RetryStream
+    OpenInIina
+    VideoClicked
+    TogglePause
+    SeekRel { delta: f64 }
+    SeekStart { ratio: f32 }
+    SeekDrag { ratio: f32 }
+    SeekEnd
+    AdjustVolume { delta: f64 }
+    ToggleMute
+    ToggleSub
+    ToggleFullscreen
+    ExitFullscreen
+    FocusSearch
+    Quit
+}
+
+pub struct AppState {
+    pub search_field: ui.TextField = ui.TextField {}
+    pub mode: PlayMode = .Sub
+    pub tab: SidebarTab = .Results
+    pub sidebar_open: bool = true
+    pub fullscreen: bool = false
+    pub hud_alpha: f32 = 1.0
+
+    pub results: Vec<AnimeItem> = []
+    pub cover_imgs: Vec<ui.ImageId> = []
+
+    pub history: Vec<HistoryEntry> = []
+    pub history_covers: Vec<ui.ImageId> = []
+
+    pub current_anime: Option<AnimeItem> = .None
+    pub current_cover: ui.ImageId = ui.ImageId.none()
+    pub pending_resume_ep: str = ""
+    pub pending_resume_pos: f64 = 0.0
+
+    pub episodes: Vec<str> = []
+    pub selected_ep: Option<u64> = .None
+
+    pub candidates: Vec<StreamCandidate> = []
+    pub active_candidate: u64 = 0u64
+    pub variants: Vec<PlayableStream> = []
+    pub active_variant: u64 = 0u64
+
+    pub loading_search: bool = false
+    pub loading_episodes: bool = false
+    pub loading_stream: bool = false
+    pub status_text: str = "Search for an anime or resume a recently played show"
+    pub error_text: str = ""
+
+    pub video_img: ui.ImageId = ui.ImageId.none()
+    pub has_external_tex: bool = false
+    pub has_iina: bool = false
+    pub stage_w: f32 = 900.0
+    pub stage_h: f32 = 540.0
+
+    pub mpv: MpvStatus = MpvStatus {}
+    pub mpv_error: str = ""
+    pub volume: f64 = 100.0
+    pub seeking: bool = false
+
+    pub pending: Vec<AppAction> = []
+}
+
+/// Formats seconds as `MM:SS` or `H:MM:SS`.
+pub fn format_time(seconds: f64) -> str {
+    if seconds <= 0.0 || seconds != seconds { return "00:00" }
+    let total = seconds.to_u64()
+    let hrs = total / 3600u64
+    let mins = (total % 3600u64) / 60u64
+    let secs = total % 60u64
+    let ms = if mins < 10u64 { "0${mins}" } else { "${mins}" }
+    let ss = if secs < 10u64 { "0${secs}" } else { "${secs}" }
+    if hrs > 0u64 {
+        "${hrs}:${ms}:${ss}"
+    } else {
+        "${ms}:${ss}"
+    }
+}
+
+/// Computes letterboxed `(w, h)` inside `(stage_w, stage_h)` for video aspect `(vw, vh)`.
+pub fn fit_video_size(stage_w: f32, stage_h: f32, vw: i32, vh: i32) -> (f32, f32) {
+    let sw = if stage_w < 160.0 { 160.0 } else { stage_w }
+    let sh = if stage_h < 90.0 { 90.0 } else { stage_h }
+    let aspect = if vw > 0 && vh > 0 { vw.to_f32() / vh.to_f32() } else { 16.0 / 9.0 }
+    let box_aspect = sw / sh
+    if box_aspect > aspect {
+        let fh = sh
+        let fw = fh * aspect
+        (fw, fh)
+    } else {
+        let fw = sw
+        let fh = fw / aspect
+        (fw, fh)
+    }
+}
+
+/// Truncates `s` to at most `max_bytes` bytes on a UTF-8 char boundary with ellipsis.
+priv fn truncate_text(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let cut = s.floor_char_boundary(max_bytes)
+    let prefix = s[0u64..cut]
+    "${prefix}..."
+}
+
+/// Returns the first character or `"A"` as a monogram for missing posters.
+priv fn monogram_of(s: str) -> str {
+    if s.is_empty() { return "A" }
+    let ch = s.byte(0u64)
+    if (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') {
+        let b = std.bytes.Bytes.new()
+        b.push_byte(ch)
+        return b.to_str() ?? "A"
+    }
+    "A"
+}
+
+priv fn active_anime_title(s: AppState) -> str {
+    if s.current_anime is .Some(item) {
+        return item.title.clone()
+    }
+    ""
+}
+
+priv fn active_anime_id(s: AppState) -> str {
+    if s.current_anime is .Some(item) {
+        return item.id.clone()
+    }
+    ""
+}
+
+priv fn active_ep_label(s: AppState) -> str {
+    if s.selected_ep is .Some(idx) && idx < s.episodes.len() {
+        return s.episodes[idx].clone()
+    }
+    ""
+}
+
+priv fn media_window_title(s: AppState) -> str {
+    let t = active_anime_title(s)
+    let ep = active_ep_label(s)
+    if !t.is_empty() && !ep.is_empty() {
+        "$t — Episode $ep"
+    } else if !t.is_empty() {
+        t
+    } else {
+        "Anime Watcher"
+    }
+}
+
+/// Upserts `s.current_anime` into `s.history` (most recent on top) and keeps `s.history_covers` aligned.
+pub fn record_history_play(mut s: AppState, ep: str, pos_sec: f64, dur_sec: f64) {
+    let .Some(item) = s.current_anime else { return }
+    let kept_cover = s.current_cover
+    let i: u64 = 0u64
+    while i < s.history.len() {
+        if s.history[i].id == item.id && kept_cover.is_none() && i < s.history_covers.len() {
+            kept_cover = s.history_covers[i]
+        }
+        i += 1u64
+    }
+    let next_covers: Vec<ui.ImageId> = []
+    next_covers.push(kept_cover)
+    let j: u64 = 0u64
+    while j < s.history.len() {
+        if s.history[j].id != item.id && next_covers.len() < MAX_HISTORY_ENTRIES {
+            let cov = if j < s.history_covers.len() { s.history_covers[j] } else { ui.ImageId.none() }
+            next_covers.push(cov)
+        }
+        j += 1u64
+    }
+    s.history_covers = next_covers
+    if s.current_cover.is_none() { s.current_cover = kept_cover }
+
+    let entry = HistoryEntry {
+        id: item.id.clone()
+        title: item.title.clone()
+        format: item.format.clone()
+        year: item.year
+        score: item.score
+        ep_count: if !s.episodes.is_empty() { s.episodes.len() } else { item.ep_count }
+        cover_url: item.cover_url.clone()
+        episode: ep.clone()
+        position_sec: pos_sec
+        duration_sec: dur_sec
+        mode: s.mode.as_str()
+    }
+    history_upsert(mut s.history, move entry)
+    s.pending.push(.SaveHistory)
+}
+
+priv fn current_player_badge(s: AppState) -> str {
+    if !s.mpv_error.is_empty() { return "mpv unavailable" }
+    if s.loading_stream { return "Resolving..." }
+    if s.mpv.has_frame != 0 {
+        if s.mpv.eof != 0 { return "Finished" }
+        if s.mpv.buffering != 0 { return "Buffering..." }
+        if s.mpv.paused != 0 { return "Paused" }
+        return "Playing"
+    }
+    if s.selected_ep is .Some(_) { return "Loading video..." }
+    "Idle"
+}
+
+pub fn app_on(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .SearchEdit { change } => {
+            let _ = s.search_field.apply_change(change)
+        }
+        .SubmitSearch => {
+            let q = s.search_field.value.trim()
+            if !q.is_empty() {
+                s.loading_search = true
+                s.error_text = ""
+                s.tab = .Results
+                s.status_text = "Searching \"$q\"..."
+                s.pending.push(.Search { query: q })
+            }
+        }
+        .ClearSearch => {
+            s.search_field.set("")
+            s.results = []
+            s.tab = .Results
+            s.error_text = ""
+            s.status_text = "Search for an anime or resume a recently played show"
+        }
+        .SetMode { idx } => {
+            let next_mode: PlayMode = if idx == 1u64 { .Dub } else { .Sub }
+            if next_mode != s.mode {
+                s.mode = next_mode
+                if s.current_anime is .Some(item) && s.selected_ep is .Some(ei) && ei < s.episodes.len() {
+                    let show_id = item.id.clone()
+                    let ep = s.episodes[ei].clone()
+                    let keep_pos = if s.mpv.file_loaded != 0 { s.mpv.time_pos } else { 0.0 }
+                    s.loading_stream = true
+                    s.error_text = ""
+                    s.status_text = "Loading Ep $ep (${s.mode.as_str()})..."
+                    record_history_play(mut s, ep.clone(), keep_pos, s.mpv.duration)
+                    s.pending.push(.FetchMedia { show_id, ep, mode: s.mode, start_sec: keep_pos })
+                }
+            }
+        }
+        .SetTab { tab } => {
+            s.tab = tab
+        }
+        .ToggleSidebar => {
+            s.sidebar_open = !s.sidebar_open
+        }
+        .SelectAnime { idx } => {
+            if idx < s.results.len() {
+                let item = s.results[idx].clone()
+                let cover = if idx < s.cover_imgs.len() { s.cover_imgs[idx] } else { ui.ImageId.none() }
+                let show_id = item.id.clone()
+                let title = item.title.clone()
+                s.current_anime = .Some(move item)
+                s.current_cover = cover
+                s.selected_ep = .None
+                s.episodes = []
+                s.candidates = []
+                s.variants = []
+                s.active_candidate = 0u64
+                s.active_variant = 0u64
+                s.tab = .Episodes
+                s.loading_episodes = true
+                s.loading_stream = false
+                s.error_text = ""
+
+                if history_find(s.history, show_id) is .Some(h) && !h.episode.is_empty() {
+                    s.mode = play_mode_from_str(h.mode)
+                    s.pending_resume_ep = h.episode.clone()
+                    s.pending_resume_pos = resume_start_sec(h.position_sec, h.duration_sec)
+                    s.status_text = "Resuming $title Ep ${h.episode}..."
+                } else {
+                    s.pending_resume_ep = ""
+                    s.pending_resume_pos = 0.0
+                    s.status_text = "Loading episodes for $title..."
+                }
+                s.pending.push(.FetchEpisodes { show_id })
+            }
+        }
+        .ResumeHistory { idx } => {
+            if idx < s.history.len() {
+                let h = s.history[idx].clone()
+                let cover = if idx < s.history_covers.len() { s.history_covers[idx] } else { ui.ImageId.none() }
+                let show_id = h.id.clone()
+                let title = h.title.clone()
+                s.current_anime = .Some(h.to_anime_item())
+                s.current_cover = cover
+                s.mode = play_mode_from_str(h.mode)
+                s.pending_resume_ep = h.episode.clone()
+                s.pending_resume_pos = resume_start_sec(h.position_sec, h.duration_sec)
+                s.selected_ep = .None
+                s.episodes = []
+                s.candidates = []
+                s.variants = []
+                s.active_candidate = 0u64
+                s.active_variant = 0u64
+                s.tab = .Episodes
+                s.loading_episodes = true
+                s.loading_stream = false
+                s.error_text = ""
+                s.status_text = "Resuming $title Ep ${h.episode}..."
+                s.pending.push(.FetchEpisodes { show_id })
+            }
+        }
+        .SelectEpisode { idx } => {
+            if s.current_anime is .Some(item) && idx < s.episodes.len() {
+                s.selected_ep = .Some(idx)
+                s.pending_resume_ep = ""
+                s.pending_resume_pos = 0.0
+                s.candidates = []
+                s.variants = []
+                s.active_candidate = 0u64
+                s.active_variant = 0u64
+                s.loading_stream = true
+                s.error_text = ""
+                let ep = s.episodes[idx].clone()
+                let show_id = item.id.clone()
+                s.status_text = "Resolving Episode $ep (${s.mode.as_str()})..."
+                record_history_play(mut s, ep.clone(), 0.0, 0.0)
+                s.pending.push(.FetchMedia { show_id, ep, mode: s.mode, start_sec: 0.0 })
+                cmds.focus(ui.key("root").child("main").child("stage"))
+            }
+        }
+        .PrevEpisode => {
+            if s.selected_ep is .Some(idx) && idx > 0u64 {
+                cmds.send(.SelectEpisode { idx: idx - 1u64 })
+            }
+        }
+        .NextEpisode => {
+            if s.selected_ep is .Some(idx) && idx + 1u64 < s.episodes.len() {
+                cmds.send(.SelectEpisode { idx: idx + 1u64 })
+            }
+        }
+        .SelectVariant { idx } => {
+            if idx < s.variants.len() {
+                s.active_variant = idx
+                s.error_text = ""
+                let st = s.variants[idx].clone()
+                let keep_pos = if s.mpv.file_loaded != 0 { s.mpv.time_pos } else { 0.0 }
+                s.status_text = "Switching to ${st.label} (${st.server})..."
+                s.pending.push(.PlayStream { stream: st, start_sec: keep_pos })
+            }
+        }
+        .NextServer => {
+            let keep_pos = if s.mpv.file_loaded != 0 { s.mpv.time_pos } else { 0.0 }
+            if s.active_candidate + 1u64 < s.candidates.len() {
+                s.active_candidate += 1u64
+                s.variants = []
+                s.active_variant = 0u64
+                s.loading_stream = true
+                s.error_text = ""
+                let srv = s.candidates[s.active_candidate].server.clone()
+                s.status_text = "Trying server $srv..."
+                s.pending.push(.FetchM3u8 { candidate_idx: s.active_candidate, start_sec: keep_pos })
+            } else if !s.candidates.is_empty() {
+                s.active_candidate = 0u64
+                s.variants = []
+                s.active_variant = 0u64
+                s.loading_stream = true
+                s.error_text = ""
+                let srv = s.candidates[0].server.clone()
+                s.status_text = "Trying server $srv..."
+                s.pending.push(.FetchM3u8 { candidate_idx: 0u64, start_sec: keep_pos })
+            }
+        }
+        .RetryStream => {
+            if s.current_anime is .Some(item) && s.selected_ep is .Some(ei) && ei < s.episodes.len() {
+                let show_id = item.id.clone()
+                let ep = s.episodes[ei].clone()
+                let keep_pos = if s.mpv.file_loaded != 0 { s.mpv.time_pos } else { 0.0 }
+                s.loading_stream = true
+                s.error_text = ""
+                s.status_text = "Retrying Episode $ep..."
+                s.pending.push(.FetchMedia { show_id, ep, mode: s.mode, start_sec: keep_pos })
+            }
+        }
+        .OpenInIina => {
+            if s.active_variant < s.variants.len() {
+                let st = s.variants[s.active_variant].clone()
+                let keep_pos = if s.mpv.file_loaded != 0 { s.mpv.time_pos } else { 0.0 }
+                s.pending.push(.MpvSetPause { paused: true })
+                s.pending.push(.OpenInIina { stream: st, title: media_window_title(s), start_sec: keep_pos })
+            }
+        }
+        .VideoClicked => {
+            cmds.focus(ui.key("root").child("main").child("stage"))
+            if s.mpv.has_frame != 0 {
+                s.pending.push(.MpvTogglePause)
+            }
+        }
+        .TogglePause => {
+            if s.mpv.has_frame != 0 || s.mpv.file_loaded != 0 {
+                s.pending.push(.MpvTogglePause)
+            }
+        }
+        .SeekRel { delta } => {
+            if s.mpv.duration > 0.0 {
+                s.pending.push(.MpvSeekRel { delta })
+            }
+        }
+        .SeekStart { ratio } => {
+            s.seeking = true
+            if s.mpv.duration > 0.0 {
+                let r = if ratio < 0.0 { 0.0 } else if ratio > 1.0 { 1.0 } else { ratio }
+                let target = s.mpv.duration * r.to_f64()
+                s.pending.push(.MpvSeekAbs { seconds: target })
+            }
+        }
+        .SeekDrag { ratio } => {
+            if s.seeking && s.mpv.duration > 0.0 {
+                let r = if ratio < 0.0 { 0.0 } else if ratio > 1.0 { 1.0 } else { ratio }
+                let target = s.mpv.duration * r.to_f64()
+                s.pending.push(.MpvSeekAbs { seconds: target })
+            }
+        }
+        .SeekEnd => {
+            s.seeking = false
+        }
+        .AdjustVolume { delta } => {
+            let next = s.volume + delta
+            let clamped = if next < 0.0 { 0.0 } else if next > 130.0 { 130.0 } else { next }
+            s.volume = clamped
+            s.pending.push(.MpvSetVolume { vol: clamped })
+        }
+        .ToggleMute => {
+            s.pending.push(.MpvToggleMute)
+        }
+        .ToggleSub => {
+            s.pending.push(.MpvToggleSub)
+        }
+        .ToggleFullscreen => {
+            s.fullscreen = !s.fullscreen
+            s.hud_alpha = 1.0
+            if s.fullscreen {
+                s.sidebar_open = false
+                cmds.focus(ui.key("root").child("main").child("stage"))
+            } else {
+                s.sidebar_open = true
+            }
+            cmds.fullscreen()
+        }
+        .ExitFullscreen => {
+            if s.fullscreen {
+                s.fullscreen = false
+                s.sidebar_open = true
+                s.hud_alpha = 1.0
+                cmds.fullscreen()
+            }
+        }
+        .FocusSearch => {
+            s.sidebar_open = true
+            cmds.focus(ui.key("root").child("sidebar").child("search_row").child("search_input"))
+        }
+        .Quit => {
+            s.pending.push(.SaveHistory)
+            s.pending.push(.MpvStop)
+            cmds.quit()
+        }
+    }
+    move cmds
+}
+
+pub fn app_draw(s: AppState, mut v: ui.View<Msg>) {
+    let bg_app = ui.Color.srgb(11u8, 13u8, 18u8, 1.0)
+    let bg_panel = ui.Color.srgb(18u8, 22u8, 31u8, 1.0)
+    let bg_card = ui.Color.srgb(26u8, 32u8, 45u8, 1.0)
+    let bg_card_hover = ui.Color.srgb(35u8, 43u8, 61u8, 1.0)
+    let bg_stage = ui.Color.srgb(5u8, 6u8, 9u8, 1.0)
+    let border_col = ui.Color.srgb(38u8, 47u8, 64u8, 1.0)
+    let accent = ui.Color.srgb(99u8, 102u8, 241u8, 1.0)
+    let accent_soft = ui.Color.srgb(49u8, 52u8, 118u8, 0.55)
+    let text_pri = ui.Color.srgb(236u8, 240u8, 248u8, 1.0)
+    let text_muted = ui.Color.srgb(139u8, 149u8, 168u8, 1.0)
+    let green = ui.Color.srgb(34u8, 197u8, 94u8, 1.0)
+    let danger = ui.Color.srgb(239u8, 68u8, 68u8, 1.0)
+
+    let root_st = v.style(ui.Style { bg: .Some(bg_app) })
+    let sidebar_st = v.style(ui.Style {
+        bg: .Some(bg_panel)
+        border_w: 1.0
+        border: .Some(border_col)
+        pad: ui.Insets { left: 14.0, top: 34.0, right: 14.0, bottom: 14.0 }
+    })
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD)
+        color: .Some(text_pri)
+    })
+    let heading_st = v.style(ui.Style {
+        font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
+        color: .Some(text_pri)
+    })
+    let body_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+        color: .Some(text_pri)
+    })
+    let muted_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+        color: .Some(text_muted)
+    })
+    let mono_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO)
+        color: .Some(text_pri)
+    })
+    let err_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        color: .Some(danger)
+    })
+    let score_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
+        color: .Some(green)
+    })
+    let accent_lbl_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
+        color: .Some(ui.Color.srgb(165u8, 180u8, 252u8, 1.0))
+    })
+
+    // Global Cmd shortcuts + Esc to exit fullscreen
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .ExitFullscreen)
+    v.key(ui.KeyIn.Char { ch: 'k' }, ui.Mods { cmd: true }, .FocusSearch)
+    v.key(ui.KeyIn.Char { ch: 'f' }, ui.Mods { cmd: true }, .FocusSearch)
+    v.key(ui.KeyIn.Char { ch: 'b' }, ui.Mods { cmd: true }, .ToggleSidebar)
+    v.key(ui.KeyIn.Char { ch: 'q' }, ui.Mods { cmd: true }, .Quit)
+
+    v.row("root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        if s.sidebar_open {
+            v.col("sidebar", ui.Box { w: .Fixed { pt: SIDEBAR_W }, h: .Fill, gap: 12.0, style: sidebar_st }) { mut v =>
+                v.row("header", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                    v.text("brand", "Anime Watcher", title_st)
+                    v.space()
+                    let mode_idx: u64 = match s.mode {
+                        .Sub => 0u64
+                        .Dub => 1u64
+                    }
+                    ui.kit.segments(mut v, "mode_seg", ["Sub", "Dub"], mode_idx, 104.0, .Dark) { i => .SetMode { idx: i } }
+                }
+
+                v.row("search_row", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                    ui.kit.field(mut v, "search_input", "Search anime...", s.search_field, .Dark) { move c =>
+                        .SearchEdit { change: move c }
+                    }
+                    v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SubmitSearch)
+                    if !s.results.is_empty() {
+                        ui.kit.button(mut v, "clear_btn", "×", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .ClearSearch)
+                    }
+                    ui.kit.button(
+                        mut v,
+                        "search_btn",
+                        if s.loading_search { "..." } else { "Go" },
+                        ui.kit.ButtonStyle { kind: .Primary, size: .Sm, disabled: s.loading_search },
+                        .Dark,
+                        .SubmitSearch,
+                    )
+                }
+
+                if s.current_anime is .Some(_) {
+                    let tab_idx: u64 = match s.tab {
+                        .Results => 0u64
+                        .Episodes => 1u64
+                    }
+                    let left_lbl = if !s.results.is_empty() {
+                        "Results (${s.results.len()})"
+                    } else {
+                        "Recent (${s.history.len()})"
+                    }
+                    let ep_lbl = "Episodes (${s.episodes.len()})"
+                    ui.kit.segments(mut v, "side_tabs", [left_lbl, ep_lbl], tab_idx, SIDEBAR_W - 28.0, .Dark) { i =>
+                        .SetTab { tab: if i == 1u64 { .Episodes } else { .Results } }
+                    }
+                }
+
+                match s.tab {
+                    .Results => draw_results_or_recent(s, mut v, bg_card, bg_card_hover, border_col, accent, accent_soft, heading_st, body_st, muted_st, score_st, accent_lbl_st)
+                    .Episodes => draw_episodes_panel(s, mut v, bg_card, bg_card_hover, border_col, accent, heading_st, body_st, muted_st, score_st)
+                }
+            }
+        }
+
+        // Right Main Stage (windowed: stacked; fullscreen: edge-to-edge video + auto-hiding floating HUD)
+        if s.fullscreen {
+            v.stack("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                draw_video_stage(s, mut v, bg_stage, bg_panel, border_col, title_st, muted_st, err_st)
+                if s.hud_alpha > 0.01 {
+                    let hud_bg = ui.Color.srgb(11u8, 13u8, 18u8, 0.82)
+                    v.col("fs_hud", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { opacity: s.hud_alpha }) }) { mut v =>
+                        draw_topbar(s, mut v, hud_bg, bg_card, border_col, heading_st, muted_st, true)
+                        v.rect("fs_mid", ui.Box { w: .Fill, h: .Fill })
+                        v.on_click(.VideoClicked)
+                        v.col("fs_dock_wrap", ui.Box { w: .Fill, pad: ui.Insets { left: 20.0, top: 0.0, right: 20.0, bottom: 18.0 } }) { mut v =>
+                            draw_player_controls(s, mut v, hud_bg, bg_card, border_col, accent, mono_st, muted_st, true)
+                        }
+                    }
+                }
+            }
+        } else {
+            v.col("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                draw_topbar(s, mut v, bg_panel, bg_card, border_col, heading_st, muted_st, false)
+                draw_video_stage(s, mut v, bg_stage, bg_panel, border_col, title_st, muted_st, err_st)
+                draw_player_controls(s, mut v, bg_panel, bg_card, border_col, accent, mono_st, muted_st, false)
+            }
+        }
+    }
+}
+
+priv fn draw_topbar(
+    s: AppState,
+    mut v: ui.View<Msg>,
+    bg_bar: ui.Color,
+    bg_card: ui.Color,
+    border_col: ui.Color,
+    heading_st: ui.StyleId,
+    muted_st: ui.StyleId,
+    floating: bool,
+) {
+    let topbar_st = v.style(ui.Style {
+        bg: .Some(bg_bar)
+        border_w: if floating { 0.0 } else { 1.0 }
+        border: .Some(border_col)
+        pad: ui.Insets.xy(14.0, 8.0)
+    })
+    v.row("topbar", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, gap: 10.0, style: topbar_st }) { mut v =>
+        ui.kit.button(
+            mut v,
+            "toggle_side",
+            if s.sidebar_open { "Hide" } else { "Browse" },
+            ui.kit.ButtonStyle { kind: .Ghost, size: .Sm },
+            .Dark,
+            .ToggleSidebar,
+        )
+        let now_title = active_anime_title(s)
+        let now_ep = active_ep_label(s)
+        let header_txt = if !now_title.is_empty() && !now_ep.is_empty() {
+            "$now_title — Episode $now_ep"
+        } else if !now_title.is_empty() {
+            now_title
+        } else {
+            "Select an anime to start watching"
+        }
+        v.text_box("now_playing", truncate_text(header_txt, 68u64), .Fill, .Hug, heading_st)
+
+        let badge = current_player_badge(s)
+        let badge_bg = if badge == "Playing" {
+            ui.Color.srgb(20u8, 83u8, 45u8, 0.7)
+        } else if badge == "mpv unavailable" {
+            ui.Color.srgb(127u8, 29u8, 29u8, 0.7)
+        } else {
+            bg_card
+        }
+        let pill_st = v.style(ui.Style {
+            corners: .Capsule
+            bg: .Some(badge_bg)
+            border_w: 1.0
+            border: .Some(border_col)
+            pad: ui.Insets.xy(10.0, 4.0)
+        })
+        v.row("status_pill", ui.Box { w: .Hug, style: pill_st, align: .Center }) { mut v =>
+            v.text("status_lbl", badge, muted_st)
+        }
+        if floating {
+            ui.kit.button(mut v, "top_exit_fs", "Esc · Exit FS", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .ExitFullscreen)
+        }
+    }
+}
+
+priv fn draw_video_stage(
+    s: AppState,
+    mut v: ui.View<Msg>,
+    bg_stage: ui.Color,
+    bg_panel: ui.Color,
+    border_col: ui.Color,
+    title_st: ui.StyleId,
+    muted_st: ui.StyleId,
+    err_st: ui.StyleId,
+) {
+    let stage_st = v.style(ui.Style {
+        bg: .Some(bg_stage)
+        clip_children: true
+    })
+    v.col("stage", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: stage_st }) { mut v =>
+        v.on_click(.VideoClicked)
+        v.on_key(ui.KeyIn.Space, ui.Mods {}, .TogglePause)
+        v.on_key(ui.KeyIn.Left, ui.Mods {}, .SeekRel { delta: -10.0 })
+        v.on_key(ui.KeyIn.Right, ui.Mods {}, .SeekRel { delta: 10.0 })
+        v.on_key(ui.KeyIn.Up, ui.Mods {}, .AdjustVolume { delta: 10.0 })
+        v.on_key(ui.KeyIn.Down, ui.Mods {}, .AdjustVolume { delta: -10.0 })
+        v.on_key(ui.KeyIn.Char { ch: 'm' }, ui.Mods {}, .ToggleMute)
+        v.on_key(ui.KeyIn.Char { ch: 's' }, ui.Mods {}, .ToggleSub)
+        v.on_key(ui.KeyIn.Char { ch: 'f' }, ui.Mods {}, .ToggleFullscreen)
+        v.on_key(ui.KeyIn.Char { ch: 'n' }, ui.Mods {}, .NextEpisode)
+        v.on_key(ui.KeyIn.Char { ch: 'p' }, ui.Mods {}, .PrevEpisode)
+        if s.mpv.has_frame != 0 && !s.video_img.is_none() {
+            let (fw, fh) = fit_video_size(s.stage_w, s.stage_h, s.mpv.video_w, s.mpv.video_h)
+            v.image("video_frame", ui.Size { w: fw, h: fh }, s.video_img)
+            v.on_click(.VideoClicked)
+        } else {
+            let card_st = v.style(ui.Style {
+                bg: .Some(bg_panel)
+                radius: 14.0
+                border_w: 1.0
+                border: .Some(border_col)
+                pad: ui.Insets.all(24.0)
+            })
+            v.col("stage_placeholder", ui.Box { w: .Fixed { pt: 460.0 }, gap: 10.0, align: .Center, style: card_st }) { mut v =>
+                let ph_title = if !s.mpv_error.is_empty() {
+                    "Embedded Video Engine Error"
+                } else if !s.error_text.is_empty() {
+                    "Stream Issue"
+                } else if s.loading_stream {
+                    "Loading Episode..."
+                } else if s.selected_ep is .Some(_) {
+                    "Buffering Video Stream..."
+                } else {
+                    "Ready to Watch"
+                }
+                v.text("ph_title", ph_title, title_st)
+                let detail = if !s.mpv_error.is_empty() {
+                    s.mpv_error.clone()
+                } else if !s.error_text.is_empty() {
+                    s.error_text.clone()
+                } else {
+                    s.status_text.clone()
+                }
+                v.text_box("ph_detail", detail, .Fill, .Hug, if !s.error_text.is_empty() || !s.mpv_error.is_empty() { err_st } else { muted_st })
+                if !s.error_text.is_empty() && s.selected_ep is .Some(_) {
+                    v.row("ph_actions", ui.Box { gap: 8.0 }) { mut v =>
+                        ui.kit.button(mut v, "retry_btn", "Retry", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, .RetryStream)
+                        if s.candidates.len() > 1u64 {
+                            ui.kit.button(mut v, "next_srv_btn", "Try Next Server", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .NextServer)
+                        }
+                    }
+                } else if s.selected_ep is .None {
+                    v.text("ph_hint", "Shortcuts: Space play/pause · ←/→ seek · ↑/↓ volume · S subs · F fullscreen", muted_st)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_results_or_recent(
+    s: AppState,
+    mut v: ui.View<Msg>,
+    bg_card: ui.Color,
+    bg_card_hover: ui.Color,
+    border_col: ui.Color,
+    accent: ui.Color,
+    accent_soft: ui.Color,
+    heading_st: ui.StyleId,
+    body_st: ui.StyleId,
+    muted_st: ui.StyleId,
+    score_st: ui.StyleId,
+    accent_lbl_st: ui.StyleId,
+) {
+    if !s.error_text.is_empty() && s.results.is_empty() {
+        let err_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(ui.Color.srgb(239u8, 68u8, 68u8, 1.0)) })
+        v.text_box("search_err", s.error_text, .Fill, .Hug, err_st)
+    }
+
+    let cur_id = active_anime_id(s)
+
+    if s.results.is_empty() {
+        if s.loading_search {
+            v.text("searching_lbl", "Searching miruro.cx...", muted_st)
+            return
+        }
+        v.text("recent_hdr", "Recently Played", heading_st)
+        if s.history.is_empty() {
+            let empty_st = v.style(ui.Style {
+                bg: .Some(bg_card)
+                radius: 10.0
+                border_w: 1.0
+                border: .Some(border_col)
+                pad: ui.Insets.all(14.0)
+            })
+            v.col("empty_history", ui.Box { w: .Fill, gap: 6.0, style: empty_st }) { mut v =>
+                v.text_box("empty_sub", "No recently watched shows yet. Search for an anime above to start watching.", .Fill, .Hug, muted_st)
+            }
+            return
+        }
+
+        let track_st = v.style(ui.Style {
+            corners: .Capsule
+            bg: .Some(ui.Color.srgb(38u8, 47u8, 64u8, 1.0))
+            clip_children: true
+        })
+        let fill_st = v.style(ui.Style {
+            corners: .Capsule
+            bg: .Some(accent)
+        })
+
+        v.scroll("history_scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+            for i in 0..s.history.len() {
+                let h = s.history[i]
+                let is_sel = !cur_id.is_empty() && h.id == cur_id
+                let card_st = v.style(ui.Style {
+                    bg: .Some(if is_sel { accent_soft } else { bg_card })
+                    hover_bg: .Some(if is_sel { accent_soft } else { bg_card_hover })
+                    radius: 10.0
+                    border_w: 1.0
+                    border: .Some(if is_sel { accent } else { border_col })
+                    pad: ui.Insets.all(8.0)
+                })
+                v.row("hist_${i}", ui.Box { w: .Fill, gap: 10.0, align: .Center, style: card_st }) { mut v =>
+                    v.on_click(.ResumeHistory { idx: i })
+                    let poster_st = v.style(ui.Style {
+                        bg: .Some(ui.Color.srgb(31u8, 38u8, 54u8, 1.0))
+                        radius: 6.0
+                        clip_children: true
+                    })
+                    let has_cover = i < s.history_covers.len() && !s.history_covers[i].is_none()
+                    v.col("poster", ui.Box { w: .Fixed { pt: 46.0 }, h: .Fixed { pt: 64.0 }, align: .Center, justify: .Center, style: poster_st }) { mut v =>
+                        if has_cover {
+                            v.image("img", ui.Size { w: 46.0, h: 64.0 }, s.history_covers[i])
+                        } else {
+                            v.text("mono", monogram_of(h.title), heading_st)
+                        }
+                    }
+                    v.col("meta", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                        v.text_box("t", truncate_text(h.title, 48u64), .Fill, .Hug, body_st)
+                        let mode_s = if h.mode == "dub" { "Dub" } else { "Sub" }
+                        let resume_s = if h.position_sec >= 3.0 && h.duration_sec > 0.0 {
+                            "Ep ${h.episode} · ${format_time(h.position_sec)} / ${format_time(h.duration_sec)} · $mode_s"
+                        } else if h.position_sec >= 3.0 {
+                            "Ep ${h.episode} · ${format_time(h.position_sec)} · $mode_s"
+                        } else {
+                            "Ep ${h.episode} · $mode_s"
+                        }
+                        v.text("ep_info", resume_s, accent_lbl_st)
+                        if h.duration_sec > 0.0 {
+                            let r_raw = (h.position_sec / h.duration_sec).to_f32()
+                            let r = if r_raw < 0.0 { 0.0 } else if r_raw > 1.0 { 1.0 } else { r_raw }
+                            let bar_w = 224.0 * r
+                            v.row("pbar", ui.Box { w: .Fixed { pt: 224.0 }, h: .Fixed { pt: 3.0 }, style: track_st }) { mut v =>
+                                v.rect("pfill", ui.Box { w: .Fixed { pt: bar_w }, h: .Fill, style: fill_st })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    v.scroll("results_scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+        for i in 0..s.results.len() {
+            let item = s.results[i]
+            let is_sel = !cur_id.is_empty() && item.id == cur_id
+            let saved = history_find(s.history, item.id)
+            let card_st = v.style(ui.Style {
+                bg: .Some(if is_sel { accent_soft } else { bg_card })
+                hover_bg: .Some(if is_sel { accent_soft } else { bg_card_hover })
+                radius: 10.0
+                border_w: 1.0
+                border: .Some(if is_sel { accent } else { border_col })
+                pad: ui.Insets.all(8.0)
+            })
+            v.row("res_${i}", ui.Box { w: .Fill, gap: 10.0, align: .Center, style: card_st }) { mut v =>
+                v.on_click(.SelectAnime { idx: i })
+                let poster_st = v.style(ui.Style {
+                    bg: .Some(ui.Color.srgb(31u8, 38u8, 54u8, 1.0))
+                    radius: 6.0
+                    clip_children: true
+                })
+                let has_cover = i < s.cover_imgs.len() && !s.cover_imgs[i].is_none()
+                v.col("poster", ui.Box { w: .Fixed { pt: 46.0 }, h: .Fixed { pt: 64.0 }, align: .Center, justify: .Center, style: poster_st }) { mut v =>
+                    if has_cover {
+                        v.image("img", ui.Size { w: 46.0, h: 64.0 }, s.cover_imgs[i])
+                    } else {
+                        v.text("mono", monogram_of(item.title), heading_st)
+                    }
+                }
+                v.col("meta", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                    v.text_box("t", truncate_text(item.title, 48u64), .Fill, .Hug, body_st)
+                    let fmt_s = if !item.format.is_empty() { item.format.clone() } else { "ANIME" }
+                    let yr_s = if item.year > 0u64 { " · ${item.year}" } else { "" }
+                    let ep_n = if item.sub_count > 0u64 { item.sub_count } else { item.ep_count }
+                    let ep_s = if ep_n > 0u64 { " · ${ep_n} ep" } else { "" }
+                    v.row("sub_row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                        v.text("info", "${fmt_s}${yr_s}${ep_s}", muted_st)
+                        if item.score > 0u64 {
+                            v.text("score", "★ ${item.score}", score_st)
+                        }
+                    }
+                    if saved is .Some(h) && !h.episode.is_empty() {
+                        v.text("resume_tag", "Resume Ep ${h.episode}", accent_lbl_st)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_episodes_panel(
+    s: AppState,
+    mut v: ui.View<Msg>,
+    bg_card: ui.Color,
+    bg_card_hover: ui.Color,
+    border_col: ui.Color,
+    accent: ui.Color,
+    heading_st: ui.StyleId,
+    body_st: ui.StyleId,
+    muted_st: ui.StyleId,
+    score_st: ui.StyleId,
+) {
+    let .Some(item) = s.current_anime else {
+        v.text("no_sel", "No anime selected", muted_st)
+        return
+    }
+
+    let info_st = v.style(ui.Style {
+        bg: .Some(bg_card)
+        radius: 10.0
+        border_w: 1.0
+        border: .Some(border_col)
+        pad: ui.Insets.all(10.0)
+    })
+    v.col("anime_card", ui.Box { w: .Fill, gap: 6.0, style: info_st }) { mut v =>
+        v.row("top", ui.Box { w: .Fill, gap: 10.0, align: .Start }) { mut v =>
+            if !s.current_cover.is_none() {
+                v.col("p", ui.Box { w: .Fixed { pt: 52.0 }, h: .Fixed { pt: 74.0 }, style: v.style(ui.Style { radius: 6.0, clip_children: true }) }) { mut v =>
+                    v.image("img", ui.Size { w: 52.0, h: 74.0 }, s.current_cover)
+                }
+            }
+            v.col("details", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                v.text_box("title", item.title, .Fill, .Hug, heading_st)
+                v.row("tags", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    if item.year > 0u64 { v.text("yr", "${item.year}", muted_st) }
+                    if !item.format.is_empty() { v.text("fmt", item.format, muted_st) }
+                    if item.score > 0u64 { v.text("sc", "★ ${item.score}", score_st) }
+                }
+                if !item.description.is_empty() {
+                    v.text_box("desc", truncate_text(item.description, 120u64), .Fill, .Hug, muted_st)
+                }
+            }
+        }
+    }
+
+    if s.loading_episodes {
+        v.text("ep_loading", "Fetching episode list...", muted_st)
+        return
+    }
+    if s.episodes.is_empty() {
+        v.text("ep_empty", "No episodes found yet.", muted_st)
+        return
+    }
+
+    let cols: u64 = 4u64
+    let ep_n = s.episodes.len()
+    v.scroll("eps_scroll", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+        let r: u64 = 0u64
+        while r < ep_n {
+            v.row("ep_row_${r}", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                let c: u64 = 0u64
+                while c < cols {
+                    let idx = r + c
+                    if idx < ep_n {
+                        let ep = s.episodes[idx]
+                        let is_cur = match s.selected_ep {
+                            .Some(se) => se == idx
+                            .None => false
+                        }
+                        let btn_st = v.style(ui.Style {
+                            bg: .Some(if is_cur { accent } else { bg_card })
+                            hover_bg: .Some(if is_cur { accent } else { bg_card_hover })
+                            radius: 7.0
+                            border_w: 1.0
+                            border: .Some(if is_cur { accent } else { border_col })
+                            pad: ui.Insets.xy(4.0, 8.0)
+                        })
+                        v.row("ep_${idx}", ui.Box { w: .Fill, justify: .Center, align: .Center, style: btn_st }) { mut v =>
+                            v.on_click(.SelectEpisode { idx })
+                            v.text("lbl", ep, body_st)
+                        }
+                    } else {
+                        v.rect("pad_${c}", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } })
+                    }
+                    c += 1u64
+                }
+            }
+            r += cols
+        }
+    }
+}
+
+priv fn draw_player_controls(
+    s: AppState,
+    mut v: ui.View<Msg>,
+    bg_panel: ui.Color,
+    bg_card: ui.Color,
+    border_col: ui.Color,
+    accent: ui.Color,
+    mono_st: ui.StyleId,
+    muted_st: ui.StyleId,
+    floating: bool,
+) {
+    let dock_st = v.style(ui.Style {
+        bg: .Some(bg_panel)
+        radius: if floating { 12.0 } else { 0.0 }
+        border_w: 1.0
+        border: .Some(border_col)
+        pad: ui.Insets.xy(16.0, 10.0)
+    })
+    v.col("controls_dock", ui.Box { w: .Fill, gap: 8.0, style: dock_st }) { mut v =>
+        let dur = s.mpv.duration
+        let pos = s.mpv.time_pos
+        let ratio = if dur > 0.0 {
+            let r = (pos / dur).to_f32()
+            if r < 0.0 { 0.0 } else if r > 1.0 { 1.0 } else { r }
+        } else {
+            0.0
+        }
+        let bar_total_w = if s.stage_w > 120.0 { s.stage_w - 32.0 } else { 400.0 }
+        let fill_w = bar_total_w * ratio
+        let track_st = v.style(ui.Style {
+            corners: .Capsule
+            bg: .Some(bg_card)
+            clip_children: true
+        })
+        let fill_st = v.style(ui.Style {
+            corners: .Capsule
+            bg: .Some(accent)
+        })
+
+        v.col("seek_hit", ui.Box { w: .Fill, h: .Fixed { pt: 18.0 }, justify: .Center }) { mut v =>
+            v.row("seek_track", ui.Box { w: .Fill, h: .Fixed { pt: 6.0 }, style: track_st }) { mut v =>
+                v.rect("seek_fill", ui.Box { w: .Fixed { pt: fill_w }, h: .Fill, style: fill_st })
+            }
+        }
+        let is_seeking = s.seeking
+        v.on_input { move e =>
+            match e.kind {
+                .Down { .. } => {
+                    if e.rect.w > 1.0 {
+                        .Send(.SeekStart { ratio: e.x / e.rect.w })
+                    } else {
+                        .Take
+                    }
+                }
+                .Move => {
+                    if is_seeking && e.rect.w > 1.0 {
+                        .Send(.SeekDrag { ratio: e.x / e.rect.w })
+                    } else {
+                        .Pass
+                    }
+                }
+                .Up { .. } => {
+                    if is_seeking { .Send(.SeekEnd) } else { .Pass }
+                }
+                .Cancel => {
+                    if is_seeking { .Send(.SeekEnd) } else { .Pass }
+                }
+                _ => .Pass
+            }
+        }
+
+        let has_prev = match s.selected_ep {
+            .Some(ei) => ei > 0u64
+            .None => false
+        }
+        let has_next = match s.selected_ep {
+            .Some(ei) => ei + 1u64 < s.episodes.len()
+            .None => false
+        }
+        let is_playing = s.mpv.has_frame != 0 && s.mpv.paused == 0
+
+        v.row("ctrl_row", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+            ui.kit.button(mut v, "prev_ep", "Prev", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: !has_prev }, .Dark, .PrevEpisode)
+            ui.kit.button(mut v, "back10", "-10s", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, disabled: dur <= 0.0 }, .Dark, .SeekRel { delta: -10.0 })
+            ui.kit.button(
+                mut v,
+                "play_btn",
+                if is_playing { "Pause" } else { "Play" },
+                ui.kit.ButtonStyle { kind: .Primary, size: .Sm, disabled: s.mpv.has_frame == 0 && s.mpv.file_loaded == 0 },
+                .Dark,
+                .TogglePause,
+            )
+            ui.kit.button(mut v, "fwd10", "+10s", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, disabled: dur <= 0.0 }, .Dark, .SeekRel { delta: 10.0 })
+            ui.kit.button(
+                mut v,
+                "next_ep",
+                "Next",
+                ui.kit.ButtonStyle {
+                    kind: if s.mpv.eof != 0 && has_next { .Primary } else { .Secondary }
+                    size: .Sm
+                    disabled: !has_next
+                },
+                .Dark,
+                .NextEpisode,
+            )
+
+            v.text("time_lbl", "${format_time(pos)} / ${format_time(dur)}", mono_st)
+            v.space()
+
+            if s.variants.len() > 1u64 {
+                let lim = if s.variants.len() > 4u64 { 4u64 } else { s.variants.len() }
+                for qi in 0..lim {
+                    let v_lbl = s.variants[qi].label
+                    let q_kind: ui.kit.ButtonKind = if qi == s.active_variant { .Primary } else { .Ghost }
+                    ui.kit.button(mut v, "q_${qi}", v_lbl, ui.kit.ButtonStyle { kind: q_kind, size: .Sm }, .Dark, .SelectVariant { idx: qi })
+                }
+            } else if !s.variants.is_empty() {
+                v.text("q_only", s.variants[0].label, muted_st)
+            }
+
+            if s.candidates.len() > 1u64 {
+                let srv_lbl = "Srv ${s.active_candidate + 1u64}/${s.candidates.len()}"
+                ui.kit.button(mut v, "srv_btn", srv_lbl, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .NextServer)
+            }
+
+            let sub_on = s.mpv.sub_visible != 0
+            ui.kit.button(
+                mut v,
+                "cc_btn",
+                if sub_on { "CC On" } else { "CC Off" },
+                ui.kit.ButtonStyle { kind: if sub_on { .Secondary } else { .Ghost }, size: .Sm },
+                .Dark,
+                .ToggleSub,
+            )
+
+            ui.kit.button(mut v, "vol_dn", "-", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .AdjustVolume { delta: -10.0 })
+            let vol_lbl = if s.mpv.muted != 0 { "Muted" } else { "${s.volume.to_u64()}%" }
+            v.text_box("vol_lbl", vol_lbl, .Fixed { pt: 44.0 }, .Hug, mono_st)
+            ui.kit.button(mut v, "vol_up", "+", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .AdjustVolume { delta: 10.0 })
+            ui.kit.button(
+                mut v,
+                "mute_btn",
+                if s.mpv.muted != 0 { "Unmute" } else { "Mute" },
+                ui.kit.ButtonStyle { kind: .Ghost, size: .Sm },
+                .Dark,
+                .ToggleMute,
+            )
+
+            if s.has_iina && !s.variants.is_empty() {
+                ui.kit.button(mut v, "iina_btn", "IINA", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .OpenInIina)
+            }
+
+            ui.kit.button(
+                mut v,
+                "fs_btn",
+                if s.fullscreen { "Exit FS" } else { "Full" },
+                ui.kit.ButtonStyle { kind: .Secondary, size: .Sm },
+                .Dark,
+                .ToggleFullscreen,
+            )
+        }
+    }
+}

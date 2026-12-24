@@ -1,0 +1,147 @@
+namespace aniwatch
+
+@repr(C)
+pub struct MpvStatus {
+    pub time_pos: f64 = 0.0
+    pub duration: f64 = 0.0
+    pub volume: f64 = 100.0
+    pub paused: i32 = 0
+    pub buffering: i32 = 0
+    pub eof: i32 = 0
+    pub muted: i32 = 0
+    pub sub_visible: i32 = 1
+    pub video_w: i32 = 0
+    pub video_h: i32 = 0
+    pub has_frame: i32 = 0
+    pub mpv_ready: i32 = 0
+    pub last_error: i32 = 0
+    pub core_idle: i32 = 0
+    pub file_loaded: i32 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct FetchMeta {
+    pub job_id: u64 = 0u64
+    pub body_len: u64 = 0u64
+    pub http_code: i32 = 0
+    pub slot_idx: i32 = 0
+}
+
+pub struct FetchDone {
+    pub job_id: u64
+    pub http_code: i32
+    pub body: Vec<u8>
+}
+
+pub extern service NativeBridge {
+    fn mpv_init() -> i32 = "ani_mpv_init"
+    fn mpv_shutdown() = "ani_mpv_shutdown"
+    fn mpv_load(
+        url: [u8],
+        referer: [u8],
+        origin: [u8],
+        audio_url: [u8],
+        sub_url: [u8],
+        is_hls: i32,
+        start_sec: f64,
+    ) -> i32 = "ani_mpv_load"
+    fn mpv_stop() = "ani_mpv_stop"
+    fn mpv_toggle_pause() = "ani_mpv_toggle_pause"
+    fn mpv_set_pause(paused: i32) = "ani_mpv_set_pause"
+    fn mpv_seek_abs(seconds: f64) = "ani_mpv_seek_abs"
+    fn mpv_seek_rel(delta: f64) = "ani_mpv_seek_rel"
+    fn mpv_set_volume(vol: f64) = "ani_mpv_set_volume"
+    fn mpv_toggle_mute() = "ani_mpv_toggle_mute"
+    fn mpv_toggle_sub() = "ani_mpv_toggle_sub"
+    fn mpv_render(mut out: [u8], w: i32, h: i32) -> i32 = "ani_mpv_render"
+    fn mpv_poll_status(mut out: [MpvStatus]) = "ani_mpv_poll_status"
+    fn player_has_iina() -> i32 = "ani_player_has_iina"
+    fn player_open_iina(
+        url: [u8],
+        referer: [u8],
+        origin: [u8],
+        audio_url: [u8],
+        sub_url: [u8],
+        title: [u8],
+        is_hls: i32,
+        start_sec: f64,
+    ) -> i32 = "ani_player_open_iina"
+    fn fetch_start(job_id: u64, url: [u8], referer: [u8], origin: [u8]) -> i32 = "ani_fetch_start"
+    fn fetch_poll(mut out: [FetchMeta]) -> i32 = "ani_fetch_poll"
+    fn fetch_take(slot_idx: i32, mut out: [u8]) -> i32 = "ani_fetch_take"
+    fn mac_is_fullscreen() -> i32 = "ani_mac_is_fullscreen"
+    fn mac_set_cursor_hidden(hidden: i32) = "ani_mac_set_cursor_hidden"
+}
+
+pub fn bridge_load_stream(stream: PlayableStream, start_sec: f64) -> i32 needs { NativeBridge } {
+    let url_b = std.bytes.of_str(stream.url)
+    let ref_b = std.bytes.of_str(stream.referer)
+    let orig_b = std.bytes.of_str(stream.origin)
+    let aud_b = std.bytes.of_str(stream.audio_url)
+    let sub_b = std.bytes.of_str(stream.sub_url)
+    let hls_i: i32 = if stream.is_hls { 1 } else { 0 }
+    NativeBridge.mpv_load(
+        url_b.view_of(),
+        ref_b.view_of(),
+        orig_b.view_of(),
+        aud_b.view_of(),
+        sub_b.view_of(),
+        hls_i,
+        start_sec,
+    )
+}
+
+pub fn bridge_open_iina(stream: PlayableStream, title: str, start_sec: f64) -> i32 needs { NativeBridge } {
+    let url_b = std.bytes.of_str(stream.url)
+    let ref_b = std.bytes.of_str(stream.referer)
+    let orig_b = std.bytes.of_str(stream.origin)
+    let aud_b = std.bytes.of_str(stream.audio_url)
+    let sub_b = std.bytes.of_str(stream.sub_url)
+    let title_b = std.bytes.of_str(title)
+    let hls_i: i32 = if stream.is_hls { 1 } else { 0 }
+    NativeBridge.player_open_iina(
+        url_b.view_of(),
+        ref_b.view_of(),
+        orig_b.view_of(),
+        aud_b.view_of(),
+        sub_b.view_of(),
+        title_b.view_of(),
+        hls_i,
+        start_sec,
+    )
+}
+
+pub fn bridge_poll_status() -> MpvStatus needs { NativeBridge } {
+    let slot: [MpvStatus; 1] = [MpvStatus {}]
+    NativeBridge.mpv_poll_status(mut slot)
+    slot[0].clone()
+}
+
+pub fn bridge_fetch_start(job_id: u64, url: str, referer: str, origin: str) -> i32 needs { NativeBridge } {
+    let url_b = std.bytes.of_str(url)
+    let ref_b = std.bytes.of_str(referer)
+    let orig_b = std.bytes.of_str(origin)
+    NativeBridge.fetch_start(job_id, url_b.view_of(), ref_b.view_of(), orig_b.view_of())
+}
+
+pub fn bridge_fetch_poll() -> Option<FetchDone> needs { NativeBridge } {
+    let meta: [FetchMeta; 1] = [FetchMeta {}]
+    if NativeBridge.fetch_poll(mut meta) == 0 {
+        return .None
+    }
+    let m = meta[0]
+    let body: Vec<u8> = Vec.with_capacity<u8>(m.body_len)
+    let i: u64 = 0u64
+    while i < m.body_len {
+        body.push(0u8)
+        i += 1u64
+    }
+    if m.body_len > 0u64 {
+        let slice: [u8] = body.items.slice_mut(0u64, m.body_len)
+        let _ = NativeBridge.fetch_take(m.slot_idx, mut slice)
+    } else {
+        let empty: [u8; 1] = [0u8]
+        let _ = NativeBridge.fetch_take(m.slot_idx, mut empty)
+    }
+    .Some(FetchDone { job_id: m.job_id, http_code: m.http_code, body })
+}
