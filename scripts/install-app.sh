@@ -88,6 +88,12 @@ cat > "$APP_DIR/Contents/Info.plist" <<'EOF'
     <true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Anime Watcher uses your local network to discover and cast anime to Chromecast and Google TV devices.</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_googlecast._tcp</string>
+    </array>
 </dict>
 </plist>
 EOF

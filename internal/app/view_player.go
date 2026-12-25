@@ -136,7 +136,7 @@ func (a *App) viewWatchTopbar(floating bool) {
 					s.Padding(4, 10), s.Align(s.Center), s.NoShrink(true),
 					s.Background(func() s.Color {
 						b := a.playerBadge()
-						if b == "Playing" {
+						if b == "Playing" || b == "Casting" {
 							return colGreenPill
 						}
 						if b == "mpv unavailable" {
@@ -247,14 +247,21 @@ func (a *App) viewVideoStage() {
 	})
 
 	stage.Children(func() {
-		ui.Show(func() bool { return a.mpvStatus.Get().HasFrame },
+		ui.Show(func() bool { return a.castStatus.Get().Connected },
 			func() {
-				ui.Image(a.videoBmp).
-					Fit(ui.Contain).
-					Style(s.Width(s.Fill), s.Height(s.Fill))
+				a.viewCastingStage()
 			},
 			func() {
-				a.viewStagePlaceholder()
+				ui.Show(func() bool { return a.mpvStatus.Get().HasFrame },
+					func() {
+						ui.Image(a.videoBmp).
+							Fit(ui.Contain).
+							Style(s.Width(s.Fill), s.Height(s.Fill))
+					},
+					func() {
+						a.viewStagePlaceholder()
+					},
+				)
 			},
 		)
 	})
@@ -390,6 +397,13 @@ func (a *App) viewSeekBar() {
 				ui.Box().Style(
 					s.Height(s.Fill), s.Radius(999), s.Background(colAccent),
 					s.Width(func() s.Length {
+						if cs := a.castStatus.Get(); cs.Connected {
+							if cs.Duration <= 0 {
+								return s.Percent(0)
+							}
+							pct := float32(cs.CurrentTime / cs.Duration * 100)
+							return s.Percent(max(0, min(pct, 100)))
+						}
 						st := a.mpvStatus.Get()
 						if st.Duration <= 0 {
 							return s.Percent(0)
@@ -408,8 +422,16 @@ func (a *App) viewControlButtonsRow() {
 		ei := a.selectedEp.Get()
 		return ei >= 0 && ei+1 < len(a.episodes.Get())
 	}
-	hasDur := func() bool { return a.mpvStatus.Get().Duration > 0 }
+	hasDur := func() bool {
+		if cs := a.castStatus.Get(); cs.Connected {
+			return cs.Duration > 0
+		}
+		return a.mpvStatus.Get().Duration > 0
+	}
 	canTogglePlay := func() bool {
+		if cs := a.castStatus.Get(); cs.Connected {
+			return cs.MediaSessionID > 0 || cs.PlayerState == "PLAYING" || cs.PlayerState == "PAUSED"
+		}
 		st := a.mpvStatus.Get()
 		return st.HasFrame || st.FileLoaded
 	}
@@ -426,6 +448,12 @@ func (a *App) viewControlButtonsRow() {
 			OnClick(func() { a.SeekRel(-10) })
 
 		ui.PrimaryButton(func() string {
+			if cs := a.castStatus.Get(); cs.Connected {
+				if cs.PlayerState == "PLAYING" || cs.PlayerState == "BUFFERING" {
+					return "Pause"
+				}
+				return "Play"
+			}
 			st := a.mpvStatus.Get()
 			if st.HasFrame && !st.Paused {
 				return "Pause"
@@ -445,6 +473,9 @@ func (a *App) viewControlButtonsRow() {
 			Style(
 				stBtnSecondary,
 				s.When(func() bool {
+					if cs := a.castStatus.Get(); cs.Connected {
+						return cs.IdleReason == "FINISHED" && hasNext()
+					}
 					return a.mpvStatus.Get().EOF && hasNext()
 				}, stBtnPrimary),
 			).
@@ -452,6 +483,9 @@ func (a *App) viewControlButtonsRow() {
 			OnClick(func() { a.NextEpisode() })
 
 		ui.Text(func() string {
+			if cs := a.castStatus.Get(); cs.Connected {
+				return fmt.Sprintf("%s / %s", FormatTime(cs.CurrentTime), FormatTime(cs.Duration))
+			}
 			st := a.mpvStatus.Get()
 			return fmt.Sprintf("%s / %s", FormatTime(st.TimePos), FormatTime(st.Duration))
 		}).Style(stMono, s.NoShrink(true), s.Padding(0, 4))
@@ -489,6 +523,12 @@ func (a *App) viewControlButtonsRow() {
 
 		// CC subtitle toggle
 		ui.Button(func() string {
+			if cs := a.castStatus.Get(); cs.Connected {
+				if cs.SubActive {
+					return "CC On"
+				}
+				return "CC Off"
+			}
 			if a.mpvStatus.Get().SubVisible {
 				return "CC On"
 			}
@@ -496,13 +536,24 @@ func (a *App) viewControlButtonsRow() {
 		}).
 			Style(
 				stBtnGhost,
-				s.When(func() bool { return a.mpvStatus.Get().SubVisible }, stBtnSecondary),
+				s.When(func() bool {
+					if cs := a.castStatus.Get(); cs.Connected {
+						return cs.SubActive
+					}
+					return a.mpvStatus.Get().SubVisible
+				}, stBtnSecondary),
 			).
 			OnClick(func() { a.ToggleSub() })
 
 		// Volume controls
 		ui.Button("-").Label("Volume down").Style(stBtnGhost, s.Padding(5, 8)).OnClick(func() { a.AdjustVolume(-10) })
 		ui.Text(func() string {
+			if cs := a.castStatus.Get(); cs.Connected {
+				if cs.Muted {
+					return "Muted"
+				}
+				return fmt.Sprintf("%.0f%%", a.volume.Get())
+			}
 			if a.mpvStatus.Get().Muted {
 				return "Muted"
 			}
@@ -510,11 +561,31 @@ func (a *App) viewControlButtonsRow() {
 		}).Style(stMono, s.Width(44), s.TextAlign(s.Center), s.NoShrink(true))
 		ui.Button("+").Label("Volume up").Style(stBtnGhost, s.Padding(5, 8)).OnClick(func() { a.AdjustVolume(10) })
 		ui.Button(func() string {
+			if cs := a.castStatus.Get(); cs.Connected {
+				if cs.Muted {
+					return "Unmute"
+				}
+				return "Mute"
+			}
 			if a.mpvStatus.Get().Muted {
 				return "Unmute"
 			}
 			return "Mute"
 		}).Style(stBtnGhost).OnClick(func() { a.ToggleMute() })
+
+		// Chromecast picker button
+		ui.Button(func() string {
+			if cs := a.castStatus.Get(); cs.Connected {
+				return "Cast · " + truncateText(cs.Device.DisplayName(), 12)
+			}
+			return "Cast"
+		}).
+			Label("Cast to Chromecast").
+			Style(
+				stBtnGhost,
+				s.When(func() bool { return a.castStatus.Get().Connected }, s.Background(colGreenPill), s.TextColor(colWhite)),
+			).
+			OnClick(func() { a.OpenCastPicker() })
 
 		// Optional IINA handoff button
 		ui.Show(func() bool { return a.hasIINA && len(a.variants.Get()) > 0 }, func() {

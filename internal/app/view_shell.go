@@ -18,6 +18,8 @@ func (a *App) View() {
 	ui.Shortcut(0, ui.KeyEscape, func() {
 		if a.fullscreen.Peek() {
 			a.ExitFullscreen()
+		} else if a.castDialogOpen.Peek() {
+			a.CloseCastPicker()
 		} else if a.detailOpen.Peek() {
 			a.CloseDetail()
 		}
@@ -33,7 +35,7 @@ func (a *App) View() {
 
 	// Playback shortcuts (only active in Watch Mode when no modal is open)
 	inWatch := func() bool {
-		return a.page.Peek() == PageWatch && !a.detailOpen.Peek()
+		return a.page.Peek() == PageWatch && !a.detailOpen.Peek() && !a.castDialogOpen.Peek()
 	}
 	ui.Shortcut(0, ui.KeySpace, func() {
 		if inWatch() {
@@ -111,6 +113,7 @@ func (a *App) View() {
 
 	// Global dialogs
 	a.viewDetailDialog()
+	a.viewCastDialog()
 	ui.AlertDialog(
 		a.confirmClearHistory,
 		"Clear Watch History?",
@@ -167,6 +170,20 @@ func (a *App) viewTopNavbar() {
 			})
 
 			ui.Spacer()
+
+			// Cast status pill in Browse Mode when connected
+			ui.Show(func() bool { return a.castStatus.Get().Connected }, func() {
+				ui.Button(func() string {
+					return "Cast · " + truncateText(a.castStatus.Get().Device.DisplayName(), 16)
+				}).
+					Label("Manage Cast").
+					Style(
+						s.Padding(5, 11), s.Radius(999), s.FontSize(11.5), s.FontWeight(s.Semibold),
+						s.Background(colGreenPill), s.TextColor(colWhite),
+						s.BorderWidth(1), s.BorderColor(colGreen), s.Cursor(s.CursorPointer),
+					).
+					OnClick(func() { a.OpenCastPicker() })
+			})
 
 			// Now Playing mini-pill (returns straight to Watch Mode if a show is loaded)
 			ui.Show(func() bool { return a.currentAnime.Get() != nil }, func() {

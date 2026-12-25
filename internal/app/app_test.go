@@ -8,6 +8,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"aniwatch-mygo/internal/cast"
 	"aniwatch-mygo/internal/history"
 	"aniwatch-mygo/internal/miruro"
 	"aniwatch-mygo/internal/mpv"
@@ -49,6 +50,70 @@ func (f *fakeMPV) LoadStream(st miruro.PlayableStream, s float64) error {
 func noopFetch(context.Context, string, string, string) ([]byte, int, error) {
 	return nil, 200, nil
 }
+
+type fakeCast struct {
+	devices     []cast.Device
+	status      cast.Status
+	loaded      []miruro.PlayableStream
+	loadedStart []float64
+	seeks       []float64
+	volumes     []float64
+	toggles     int
+	mutes       int
+	subs        int
+	disconnects int
+}
+
+func (f *fakeCast) Discover(context.Context) ([]cast.Device, error) { return f.devices, nil }
+func (f *fakeCast) Connect(_ context.Context, dev cast.Device) error {
+	f.status.Connected = true
+	f.status.Device = dev
+	f.status.PlayerState = "IDLE"
+	f.status.Volume = 80
+	return nil
+}
+func (f *fakeCast) Disconnect() error {
+	f.disconnects++
+	f.status = cast.Status{}
+	return nil
+}
+func (f *fakeCast) Load(_ context.Context, st miruro.PlayableStream, _, _, _ string, startSec float64) error {
+	f.loaded = append(f.loaded, st)
+	f.loadedStart = append(f.loadedStart, startSec)
+	f.status.PlayerState = "PLAYING"
+	f.status.MediaSessionID = 42
+	f.status.CurrentTime = startSec
+	f.status.Duration = 1440
+	f.status.HasSubTrack = st.SubURL != ""
+	f.status.SubActive = st.SubURL != ""
+	return nil
+}
+func (f *fakeCast) Play() error  { f.status.PlayerState = "PLAYING"; return nil }
+func (f *fakeCast) Pause() error { f.status.PlayerState = "PAUSED"; return nil }
+func (f *fakeCast) TogglePause() error {
+	f.toggles++
+	if f.status.PlayerState == "PAUSED" {
+		f.status.PlayerState = "PLAYING"
+	} else {
+		f.status.PlayerState = "PAUSED"
+	}
+	return nil
+}
+func (f *fakeCast) Seek(sec float64) error {
+	f.seeks = append(f.seeks, sec)
+	f.status.CurrentTime = sec
+	return nil
+}
+func (f *fakeCast) SeekRel(delta float64) error { return f.Seek(f.status.CurrentTime + delta) }
+func (f *fakeCast) SetVolume(vol float64) error {
+	f.volumes = append(f.volumes, vol)
+	f.status.Volume = vol
+	return nil
+}
+func (f *fakeCast) ToggleMute() error { f.mutes++; f.status.Muted = !f.status.Muted; return nil }
+func (f *fakeCast) ToggleSub() error  { f.subs++; f.status.SubActive = !f.status.SubActive; return nil }
+func (f *fakeCast) Status() cast.Status { return f.status }
+func (f *fakeCast) Close()              {}
 
 func newTestApp(fm *fakeMPV, hooks WindowHooks) *App {
 	if hooks.LoadHistory == nil {
@@ -473,5 +538,95 @@ func TestHeadlessSearchInputTypingAndRender(t *testing.T) {
 	img := tester.Image()
 	if img == nil || img.Bounds().Dx() != DefaultWinW || img.Bounds().Dy() != DefaultWinH {
 		t.Fatalf("unexpected rendered image bounds: %v", img)
+	}
+}
+
+func TestHeadlessChromecastPickerHandoffAndControls(t *testing.T) {
+	fm := &fakeMPV{}
+	fc := &fakeCast{
+		devices: []cast.Device{{
+			ID:    "cc-1",
+			Name:  "Living Room TV",
+			Model: "Chromecast with Google TV",
+			Host:  "192.168.1.50",
+			Port:  8009,
+		}},
+	}
+	a := New(Options{
+		MPV:          fm,
+		Cast:         fc,
+		Fetch:        noopFetch,
+		DisableLoops: true,
+		Hooks: WindowHooks{
+			LoadHistory: func() []history.Entry { return nil },
+			SaveHistory: func([]history.Entry) error { return nil },
+			LoadSubs:    func() []subs.Subscription { return nil },
+			SaveSubs:    func([]subs.Subscription) error { return nil },
+		},
+	})
+	a.page.Set(PageWatch)
+	a.currentAnime.Set(&miruro.AnimeItem{ID: "show1", Title: "Frieren"})
+	a.episodes.Set([]string{"1", "2"})
+	a.selectedEp.Set(0)
+	a.mpvStatus.Set(mpv.Status{Ready: true, FileLoaded: true, HasFrame: true, TimePos: 150.0, Duration: 1440.0})
+	a.variants.Set([]miruro.PlayableStream{{
+		Label: "1080p", Height: 1080, Server: "srv", URL: "https://ex/1.m3u8", SubURL: "https://ex/en.vtt", IsHLS: true,
+	}})
+
+	tester := ui.NewTester(a.View, DefaultWinW, DefaultWinH)
+	defer tester.Close()
+
+	// Click Cast button -> opens Cast picker dialog and lists Living Room TV.
+	if err := tester.Click("Cast to Chromecast"); err != nil {
+		t.Fatalf("click Cast button: %v", err)
+	}
+	if !a.castDialogOpen.Peek() || !tester.HasText("Living Room TV") {
+		t.Fatalf("expected Cast picker dialog with Living Room TV, open=%v texts=%v", a.castDialogOpen.Peek(), tester.Texts())
+	}
+
+	// Click Living Room TV -> pauses local libmpv and loads stream on Chromecast at 150s.
+	if err := tester.Click("Cast to Living Room TV"); err != nil {
+		t.Fatalf("click Living Room TV: %v", err)
+	}
+	if !a.castStatus.Peek().Connected || a.castDialogOpen.Peek() {
+		t.Fatalf("expected connected and dialog closed: status=%+v open=%v", a.castStatus.Peek(), a.castDialogOpen.Peek())
+	}
+	if len(fc.loaded) != 1 || fc.loadedStart[0] != 150.0 {
+		t.Fatalf("expected Chromecast Load at 150s, got loaded=%d starts=%v", len(fc.loaded), fc.loadedStart)
+	}
+	if len(fm.pausedCalls) == 0 || !fm.pausedCalls[len(fm.pausedCalls)-1] {
+		t.Fatalf("expected local libmpv paused when casting started")
+	}
+	if !tester.HasText("CASTING TO Living Room TV") {
+		t.Fatalf("expected Casting stage card, got texts: %v", tester.Texts())
+	}
+
+	// Playback controls route to Chromecast instead of local libmpv.
+	a.TogglePause()
+	a.SeekRel(30)
+	a.ToggleMute()
+	a.ToggleSub()
+	if fc.toggles != 1 || len(fc.seeks) != 1 || fc.seeks[0] != 180.0 || fc.mutes != 1 || fc.subs != 1 {
+		t.Fatalf("controls did not route to Cast: toggles=%d seeks=%v mutes=%d subs=%d", fc.toggles, fc.seeks, fc.mutes, fc.subs)
+	}
+	if fm.togglePauses != 0 || len(fm.seeksRel) != 0 {
+		t.Fatalf("local mpv should not receive commands while casting")
+	}
+
+	// Stop Casting hands playback back to local libmpv at 180s.
+	if err := tester.Click("Stop Casting"); err != nil {
+		t.Fatalf("click Stop Casting: %v", err)
+	}
+	if a.castStatus.Peek().Connected || fc.disconnects != 1 {
+		t.Fatalf("expected Cast disconnected")
+	}
+	if len(fm.seeksAbs) == 0 || fm.seeksAbs[len(fm.seeksAbs)-1] != 180.0 {
+		t.Fatalf("expected local libmpv seeked back to 180s on disconnect, got %v", fm.seeksAbs)
+	}
+	if u := tester.Untracked(); len(u) != 0 {
+		t.Fatalf("unexpected untracked signal reads: %v", u)
+	}
+	if ow := tester.OwnedWrites(); len(ow) != 0 {
+		t.Fatalf("unexpected owned writes: %v", ow)
 	}
 }

@@ -16,6 +16,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"aniwatch-mygo/internal/anilist"
+	"aniwatch-mygo/internal/cast"
 	"aniwatch-mygo/internal/history"
 	"aniwatch-mygo/internal/imgcache"
 	"aniwatch-mygo/internal/miruro"
@@ -97,6 +98,7 @@ type WindowHooks struct {
 // Options configures a new App controller.
 type Options struct {
 	MPV          mpv.Backend
+	Cast         cast.Controller
 	Fetch        FetchFunc
 	AniList      *anilist.Client
 	ImageCache   *imgcache.Cache
@@ -107,6 +109,7 @@ type Options struct {
 // App holds all reactive UI state, playback orchestration, and async workers.
 type App struct {
 	mpv      mpv.Backend
+	cast     cast.Controller
 	fetch    FetchFunc
 	al       *anilist.Client
 	imgCache *imgcache.Cache
@@ -171,6 +174,15 @@ type App struct {
 	mpvStatus *ui.Signal[mpv.Status]
 	volume    *ui.Signal[float64]
 
+	// Chromecast state
+	castDialogOpen  *ui.Signal[bool]
+	castDevices     *ui.Signal[[]cast.Device]
+	castDiscovering *ui.Signal[bool]
+	castConnecting  *ui.Signal[bool]
+	castManualAddr  *ui.Signal[string]
+	castError       *ui.Signal[string]
+	castStatus      *ui.Signal[cast.Status]
+
 	// Video display bitmap (updated zero-copy via Bitmap.Update on the UI thread).
 	videoBmp *ui.Bitmap
 
@@ -220,6 +232,10 @@ func New(opts Options) *App {
 	if backend == nil {
 		backend = mpv.NewClient()
 	}
+	castCtrl := opts.Cast
+	if castCtrl == nil {
+		castCtrl = cast.NewClient()
+	}
 	fetchFn := opts.Fetch
 	if fetchFn == nil {
 		fetchFn = miruro.Fetch
@@ -254,6 +270,7 @@ func New(opts Options) *App {
 
 	a := &App{
 		mpv:                 backend,
+		cast:                castCtrl,
 		fetch:               fetchFn,
 		al:                  alClient,
 		imgCache:            cache,
@@ -305,6 +322,13 @@ func New(opts Options) *App {
 		mpvError:            ui.NewSignal(""),
 		mpvStatus:           ui.NewSignal(mpv.Status{Volume: 100, SubVisible: true}),
 		volume:              ui.NewSignal(100.0),
+		castDialogOpen:      ui.NewSignal(false),
+		castDevices:         ui.NewSignalFunc[[]cast.Device](nil, nil),
+		castDiscovering:     ui.NewSignal(false),
+		castConnecting:      ui.NewSignal(false),
+		castManualAddr:      ui.NewSignal(""),
+		castError:           ui.NewSignal(""),
+		castStatus:          ui.NewSignal(cast.Status{}),
 		videoBmp:            ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 2, 2))),
 		anilistToMiruro:     make(map[string]string),
 		stageW:              960,
@@ -359,12 +383,15 @@ func (a *App) StartBackground() {
 	})
 }
 
-// Shutdown persists live watch progress, stops background loops, and shuts down libmpv.
+// Shutdown persists live watch progress, stops background loops, and shuts down libmpv & Chromecast.
 func (a *App) Shutdown() {
 	a.stopOnce.Do(func() {
 		a.FlushLiveProgress()
 		a.cancelBase()
 		close(a.stopCh)
+		if a.cast != nil {
+			a.cast.Close()
+		}
 		a.mpv.SetOnFrame(nil)
 		a.mpv.Stop()
 		a.mpv.Shutdown()
@@ -1239,8 +1266,13 @@ func (a *App) videoAndStatusLoop() {
 			st := a.mpv.PollStatus()
 			lastStatus = st
 			renderIfReady(st)
+			var cs cast.Status
+			if a.cast != nil {
+				cs = a.cast.Status()
+			}
 			a.post(func() {
 				a.applyMpvStatus(st)
+				a.applyCastStatus(cs)
 			})
 		}
 	}
@@ -1306,11 +1338,12 @@ func (a *App) FlushLiveProgress() {
 	cur := a.currentAnime.Peek()
 	epIdx := a.selectedEp.Peek()
 	eps := a.episodes.Peek()
-	st := a.mpvStatus.Peek()
 	entries := a.historyEntries.Peek()
-	if cur != nil && epIdx >= 0 && epIdx < len(eps) && st.FileLoaded && st.TimePos > 0 {
-		history.UpdateProgress(entries, cur.ID, eps[epIdx], st.TimePos, st.Duration)
-		a.lastSavedPos = st.TimePos
+	pos := a.activeTimePos()
+	dur := a.activeDuration()
+	if cur != nil && epIdx >= 0 && epIdx < len(eps) && pos > 0 {
+		history.UpdateProgress(entries, cur.ID, eps[epIdx], pos, dur)
+		a.lastSavedPos = pos
 	}
 	if a.hooks.SaveHistory != nil && len(entries) > 0 {
 		_ = a.hooks.SaveHistory(entries)
@@ -1435,15 +1468,11 @@ func (a *App) SetMode(next PlayMode) {
 	eps := a.episodes.Peek()
 	if item != nil && epIdx >= 0 && epIdx < len(eps) {
 		ep := eps[epIdx]
-		st := a.mpvStatus.Peek()
-		keepPos := 0.0
-		if st.FileLoaded {
-			keepPos = st.TimePos
-		}
+		keepPos := a.activeTimePos()
 		a.loadingStream.Set(true)
 		a.errorText.Set("")
 		a.statusText.Set(fmt.Sprintf("Loading Ep %s (%s)...", ep, next.String()))
-		a.recordHistoryPlay(ep, keepPos, st.Duration)
+		a.recordHistoryPlay(ep, keepPos, a.activeDuration())
 		a.fetchMedia(item.ID, ep, next, keepPos)
 	}
 }
@@ -1519,11 +1548,7 @@ func (a *App) SelectVariant(idx int) {
 	a.activeVariant.Set(idx)
 	a.errorText.Set("")
 	st := vars[idx]
-	cur := a.mpvStatus.Peek()
-	keepPos := 0.0
-	if cur.FileLoaded {
-		keepPos = cur.TimePos
-	}
+	keepPos := a.activeTimePos()
 	a.statusText.Set(fmt.Sprintf("Switching to %s (%s)...", st.Label, st.Server))
 	a.playStream(st, keepPos)
 }
@@ -1533,11 +1558,7 @@ func (a *App) NextServer() {
 	if len(cands) == 0 {
 		return
 	}
-	cur := a.mpvStatus.Peek()
-	keepPos := 0.0
-	if cur.FileLoaded {
-		keepPos = cur.TimePos
-	}
+	keepPos := a.activeTimePos()
 	nextIdx := a.activeCandidate.Peek() + 1
 	if nextIdx >= len(cands) {
 		nextIdx = 0
@@ -1560,11 +1581,7 @@ func (a *App) RetryStream() {
 		return
 	}
 	ep := eps[epIdx]
-	cur := a.mpvStatus.Peek()
-	keepPos := 0.0
-	if cur.FileLoaded {
-		keepPos = cur.TimePos
-	}
+	keepPos := a.activeTimePos()
 	a.loadingStream.Set(true)
 	a.errorText.Set("")
 	a.statusText.Set(fmt.Sprintf("Retrying Episode %s...", ep))
@@ -1590,6 +1607,11 @@ func (a *App) OpenInIINA() {
 }
 
 func (a *App) TogglePause() {
+	if a.isCasting() {
+		_ = a.cast.TogglePause()
+		a.castStatus.Set(a.cast.Status())
+		return
+	}
 	st := a.mpvStatus.Peek()
 	if st.HasFrame || st.FileLoaded {
 		a.mpv.TogglePause()
@@ -1597,31 +1619,64 @@ func (a *App) TogglePause() {
 }
 
 func (a *App) SeekRel(delta float64) {
+	if a.isCasting() {
+		if a.castStatus.Peek().Duration > 0 {
+			_ = a.cast.SeekRel(delta)
+			a.castStatus.Set(a.cast.Status())
+		}
+		return
+	}
 	if a.mpvStatus.Peek().Duration > 0 {
 		a.mpv.SeekRel(delta)
 	}
 }
 
 func (a *App) SeekToRatio(ratio float32) {
+	r := max(float32(0), min(ratio, 1))
+	if a.isCasting() {
+		dur := a.castStatus.Peek().Duration
+		if dur <= 0 {
+			return
+		}
+		_ = a.cast.Seek(dur * float64(r))
+		a.castStatus.Set(a.cast.Status())
+		return
+	}
 	dur := a.mpvStatus.Peek().Duration
 	if dur <= 0 {
 		return
 	}
-	r := max(float32(0), min(ratio, 1))
 	a.mpv.SeekAbs(dur * float64(r))
 }
 
 func (a *App) AdjustVolume(delta float64) {
+	if a.isCasting() {
+		next := max(0.0, min(a.volume.Peek()+delta, 100.0))
+		a.volume.Set(next)
+		_ = a.cast.SetVolume(next)
+		a.castStatus.Set(a.cast.Status())
+		return
+	}
 	next := max(0.0, min(a.volume.Peek()+delta, 130.0))
 	a.volume.Set(next)
 	a.mpv.SetVolume(next)
 }
 
 func (a *App) ToggleMute() {
+	if a.isCasting() {
+		_ = a.cast.ToggleMute()
+		a.castStatus.Set(a.cast.Status())
+		return
+	}
 	a.mpv.ToggleMute()
 }
 
 func (a *App) ToggleSub() {
+	if a.isCasting() {
+		_ = a.cast.ToggleSub()
+		a.castStatus.Set(a.cast.Status())
+		return
+	}
 	a.mpv.ToggleSub()
 }
 
@@ -1896,6 +1951,16 @@ func (a *App) playStream(st miruro.PlayableStream, startSec float64) {
 	a.lastMpvError = 0
 	a.pendingStartSec = startSec
 	a.lastSavedPos = startSec
+	if a.isCasting() {
+		a.mpv.SetPause(true)
+		title, subtitle, coverURL := a.castMediaMeta()
+		a.castLoadStream(st, title, subtitle, coverURL, startSec)
+		return
+	}
+	a.playLocalStream(st, startSec)
+}
+
+func (a *App) playLocalStream(st miruro.PlayableStream, startSec float64) {
 	if err := a.mpv.LoadStream(st, startSec); err != nil {
 		a.errorText.Set(fmt.Sprintf("Failed to load stream: %v", err))
 	}
@@ -1931,6 +1996,21 @@ func (a *App) mediaWindowTitle() string {
 }
 
 func (a *App) playerBadge() string {
+	if cs := a.castStatus.Get(); cs.Connected {
+		switch cs.PlayerState {
+		case "PLAYING":
+			return "Casting"
+		case "PAUSED":
+			return "Cast Paused"
+		case "BUFFERING":
+			return "Cast Buffering..."
+		default:
+			if cs.IdleReason == "FINISHED" {
+				return "Finished"
+			}
+			return "Cast Ready"
+		}
+	}
 	if a.mpvError.Get() != "" {
 		return "mpv unavailable"
 	}
