@@ -126,50 +126,12 @@ var (
 	activeCli   atomic.Pointer[Client]
 )
 
-func setLocaleNumericC() {
-	if runtime.GOOS != "darwin" {
-		return
-	}
-	sysLib, err := purego.Dlopen("/usr/lib/libSystem.B.dylib", purego.RTLD_LAZY|purego.RTLD_LOCAL)
-	if err != nil {
-		return
-	}
-	var fn func(category int32, locale *byte) uintptr
-	purego.RegisterLibFunc(&fn, sysLib, "setlocale")
-	cLoc := cstr("C")
-	fn(lcNumericDarwin, &cLoc[0])
-	runtime.KeepAlive(cLoc)
-}
-
 func loadLibmpv() error {
 	libOnce.Do(func() {
 		setLocaleNumericC()
-		candidates := []string{
-			os.Getenv("ANIWATCH_LIBMPV"),
-			"/opt/homebrew/lib/libmpv.2.dylib",
-			"/usr/local/lib/libmpv.2.dylib",
-			"/Applications/IINA.app/Contents/Frameworks/libmpv.2.dylib",
-			"libmpv.2.dylib",
-		}
-		var handle uintptr
-		var lastErr error
-		for _, p := range candidates {
-			if p == "" {
-				continue
-			}
-			h, err := purego.Dlopen(p, purego.RTLD_NOW|purego.RTLD_LOCAL)
-			if err == nil {
-				handle = h
-				break
-			}
-			lastErr = err
-		}
-		if handle == 0 {
-			if lastErr != nil {
-				libErr = fmt.Errorf("failed to load libmpv.2.dylib: %w", lastErr)
-			} else {
-				libErr = errors.New("failed to load libmpv.2.dylib")
-			}
+		handle, err := openLibmpv()
+		if err != nil {
+			libErr = err
 			return
 		}
 

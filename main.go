@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/plugins/updater"
 	"github.com/egoist/mygo/ui"
 
 	"aniwatch-mygo/internal/app"
@@ -120,7 +121,51 @@ func main() {
 	var win *mygo.Window
 	var controller *app.App
 
+	mygo.Use(updater.Plugin)
+
 	mygo.App.WhenReady(func() {
+		mygo.App.SetMenu(mygo.NewMenu([]*mygo.MenuItem{
+			{
+				Label: "Anime Watcher",
+				Submenu: []*mygo.MenuItem{
+					{Role: mygo.RoleAbout},
+					updater.MenuItem(),
+					mygo.Separator(),
+					{Role: mygo.RoleHide},
+					{Role: mygo.RoleHideOthers},
+					{Role: mygo.RoleUnhide},
+					mygo.Separator(),
+					{Role: mygo.RoleQuit},
+				},
+			},
+			{
+				Label: "Edit",
+				Submenu: []*mygo.MenuItem{
+					{Role: mygo.RoleUndo},
+					{Role: mygo.RoleRedo},
+					mygo.Separator(),
+					{Role: mygo.RoleCut},
+					{Role: mygo.RoleCopy},
+					{Role: mygo.RolePaste},
+					{Role: mygo.RoleSelectAll},
+				},
+			},
+			{
+				Label: "View",
+				Submenu: []*mygo.MenuItem{
+					{Role: mygo.RoleToggleFullScreen},
+				},
+			},
+			{
+				Label: "Window",
+				Submenu: []*mygo.MenuItem{
+					{Role: mygo.RoleMinimize},
+					{Role: mygo.RoleZoom},
+					{Role: mygo.RoleClose},
+				},
+			},
+		}))
+
 		controller = app.New(app.Options{
 			Hooks: app.WindowHooks{
 				SetFullScreen: func(v bool) {
@@ -139,12 +184,13 @@ func main() {
 				Quit: func() {
 					mygo.App.Quit()
 				},
-				HasIINA:     mpv.HasIINA(),
-				OpenIINA:    mpv.OpenInIINA,
-				LoadHistory: history.Load,
-				SaveHistory: history.Save,
-				LoadSubs:    subs.Load,
-				SaveSubs:    subs.Save,
+				CheckUpdates: updater.CheckForUpdates,
+				HasIINA:      mpv.HasIINA(),
+				OpenIINA:     mpv.OpenInIINA,
+				LoadHistory:  history.Load,
+				SaveHistory:  history.Save,
+				LoadSubs:     subs.Load,
+				SaveSubs:     subs.Save,
 			},
 		})
 

@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -81,12 +82,22 @@ const (
 
 // FindCurlExe locates curl-impersonate (preferring curl_firefox135, curl_chrome136) with fallback to curl.
 func FindCurlExe() string {
+	if runtime.GOOS == "windows" {
+		for _, name := range []string{"curl_firefox135.exe", "curl_chrome136.exe", "curl.exe"} {
+			if p, err := exec.LookPath(name); err == nil {
+				return p
+			}
+		}
+		return `C:\Windows\System32\curl.exe`
+	}
 	candidates := []string{
 		"/opt/homebrew/bin/curl_firefox135",
 		"/opt/homebrew/bin/curl_chrome136",
 		"/opt/homebrew/bin/curl_chrome116",
 		"/usr/local/bin/curl_firefox135",
 		"/usr/local/bin/curl_chrome136",
+		"/usr/bin/curl_firefox135",
+		"/usr/bin/curl_chrome136",
 		"/opt/homebrew/opt/curl/bin/curl",
 		"/usr/bin/curl",
 	}
@@ -120,6 +131,7 @@ func Fetch(ctx context.Context, targetURL, referer, origin string) ([]byte, int,
 	args = append(args, "-w", "\n%{http_code}", targetURL)
 
 	cmd := exec.CommandContext(ctx, curlBin, args...)
+	configureCmd(cmd)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, -1, err

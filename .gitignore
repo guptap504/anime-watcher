@@ -1,4 +1,9 @@
 .DS_Store
 aniwatch
+aniwatch-mygo
 *.out
 *.log
+dist/
+resources/
+mygo-update.key
+mygo-update.pub

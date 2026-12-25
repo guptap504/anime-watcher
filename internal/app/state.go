@@ -87,6 +87,7 @@ type WindowHooks struct {
 	IsFullScreen  func() bool
 	SetTitle      func(string)
 	Quit          func()
+	CheckUpdates  func()
 	OpenIINA      func(st miruro.PlayableStream, title string, startSec float64) error
 	HasIINA       bool
 	LoadHistory   func() []history.Entry
@@ -359,7 +360,7 @@ func New(opts Options) *App {
 	}
 
 	if err := a.mpv.Init(); err != nil {
-		a.mpvError.Set(fmt.Sprintf("Could not initialize libmpv (%v). Install mpv via: brew install mpv", err))
+		a.mpvError.Set(fmt.Sprintf("Could not initialize libmpv (%v). %s", err, mpv.InstallHint()))
 	} else {
 		a.mpv.SetOnFrame(func() {
 			select {
@@ -1837,6 +1838,13 @@ func (a *App) Quit() {
 	a.mpv.Stop()
 	if a.hooks.Quit != nil {
 		a.hooks.Quit()
+	}
+}
+
+// CheckForUpdates opens the MyGo Sparkle-style auto-updater check window.
+func (a *App) CheckForUpdates() {
+	if a.hooks.CheckUpdates != nil {
+		a.hooks.CheckUpdates()
 	}
 }
 

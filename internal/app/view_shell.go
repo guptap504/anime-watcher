@@ -243,6 +243,14 @@ func (a *App) viewTopNavbar() {
 
 			// Global Sub / Dub toggle
 			a.viewModeToggle()
+
+			// Cross-platform Check for Updates button (useful on Windows/Linux alongside macOS menu)
+			if a.hooks.CheckUpdates != nil {
+				ui.Button("↻").
+					Label("Check for Updates").
+					Style(stBtnGhost, s.Padding(5, 8), s.FontSize(14), s.TextColor(colTextMuted)).
+					OnClick(func() { a.CheckForUpdates() })
+			}
 		})
 }
 

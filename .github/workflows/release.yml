@@ -1,0 +1,200 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 1.0.0)"
+        required: true
+        default: "1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  resolve-version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            V="${{ github.event.inputs.version }}"
+            V="${V#v}"
+          else
+            V="${GITHUB_REF_NAME#v}"
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "tag=v$V" >> "$GITHUB_OUTPUT"
+
+  build-macos:
+    needs: resolve-version
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install MyGo CLI
+        run: go install github.com/egoist/mygo/cmd/mygo@v1.0.0-beta.15
+
+      - name: Build macOS (.app, .dmg, and signed updates)
+        env:
+          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
+        run: |
+          "$(go env GOPATH)/bin/mygo" build \
+            -platform darwin/arm64,darwin/amd64 \
+            -version "${{ needs.resolve-version.outputs.version }}"
+
+      - name: Package .app archives & collect release files
+        run: |
+          VER="${{ needs.resolve-version.outputs.version }}"
+          mkdir -p release-files
+          for arch in arm64 amd64; do
+            dir="dist/darwin-${arch}"
+            if [ -d "${dir}/Anime Watcher.app" ]; then
+              ditto -c -k --sequesterRsrc --keepParent \
+                "${dir}/Anime Watcher.app" \
+                "release-files/anime-watcher-${VER}-darwin-${arch}.app.zip"
+            fi
+            cp -f "${dir}"/*.dmg release-files/ 2>/dev/null || true
+            cp -f "${dir}"/*.tar.gz release-files/ 2>/dev/null || true
+            cp -f "${dir}"/*.delta release-files/ 2>/dev/null || true
+            cp -f "${dir}"/update-*.json release-files/ 2>/dev/null || true
+          done
+          ls -lh release-files/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: release-files/*
+
+  build-windows:
+    needs: resolve-version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install MyGo CLI
+        run: go install github.com/egoist/mygo/cmd/mygo@v1.0.0-beta.15
+
+      - name: Bundle libmpv-2.dll (best-effort)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "resources/windows-amd64" | Out-Null
+          try {
+            $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest" -Headers @{ "User-Agent" = "anime-watcher-ci" }
+            $asset = $rel.assets | Where-Object { $_.name -match "^mpv-dev-x86_64-\d+.*\.7z$" -and $_.name -notmatch "v3" } | Select-Object -First 1
+            if ($asset) {
+              Write-Host "Downloading $($asset.name)..."
+              Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "mpv-dev.7z"
+              7z e mpv-dev.7z -oresources/windows-amd64 libmpv-2.dll -y | Out-Null
+              Remove-Item -Force mpv-dev.7z
+              Get-ChildItem resources/windows-amd64
+            }
+          } catch {
+            Write-Warning "Could not bundle libmpv-2.dll automatically: $_"
+          }
+
+      - name: Build Windows Installer (.exe) and signed updates
+        shell: pwsh
+        env:
+          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
+        run: |
+          $gopath = go env GOPATH
+          & "$gopath\bin\mygo.exe" build `
+            -platform windows/amd64 `
+            -version "${{ needs.resolve-version.outputs.version }}"
+
+      - name: Collect Windows release files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "release-files" | Out-Null
+          $dir = "dist/windows-amd64"
+          Get-ChildItem $dir -Include "*.exe","*.tar.gz","*.zip","*.delta","update-*.json" -Recurse |
+            Where-Object { $_.Name -notlike "Anime Watcher.exe" } |
+            Copy-Item -Destination "release-files/" -Force
+          Get-ChildItem release-files
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: release-files/*
+
+  build-linux:
+    needs: resolve-version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install MyGo CLI
+        run: go install github.com/egoist/mygo/cmd/mygo@v1.0.0-beta.15
+
+      - name: Build Linux (.AppImage, .tar.gz, and signed updates)
+        env:
+          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
+        run: |
+          "$(go env GOPATH)/bin/mygo" build \
+            -platform linux/amd64 \
+            -version "${{ needs.resolve-version.outputs.version }}"
+
+      - name: Collect Linux release files
+        run: |
+          mkdir -p release-files
+          dir="dist/linux-amd64"
+          cp -f "${dir}"/*.AppImage release-files/ 2>/dev/null || true
+          cp -f "${dir}"/*.tar.gz release-files/ 2>/dev/null || true
+          cp -f "${dir}"/*.delta release-files/ 2>/dev/null || true
+          cp -f "${dir}"/update-*.json release-files/ 2>/dev/null || true
+          ls -lh release-files/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: release-files/*
+
+  publish:
+    needs: [resolve-version, build-macos, build-windows, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd artifacts
+          sha256sum * > SHA256SUMS
+          ls -lh
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ needs.resolve-version.outputs.tag }}"
+          VER="${{ needs.resolve-version.outputs.version }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" artifacts/* --clobber
+          else
+            gh release create "$TAG" artifacts/* \
+              --title "Anime Watcher v${VER}" \
+              --generate-notes
+          fi

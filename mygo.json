@@ -1,0 +1,33 @@
+{
+  "name": "Anime Watcher",
+  "slug": "anime-watcher",
+  "identifier": "com.aniwatch.app",
+  "version": "1.0.0",
+  "icon": "assets/AppIcon.png",
+  "out": "dist",
+  "updates": {
+    "github": "guptap504/anime-watcher",
+    "publicKey": "xreW+RrpM8MV7qsxtlhdq1w3vXG1H7m8zEesEBaFyYU="
+  },
+  "macos": {
+    "icon": "assets/AppIcon.icns",
+    "minimumSystemVersion": "13.0",
+    "formats": ["dmg"],
+    "infoPlist": {
+      "LSApplicationCategoryType": "public.app-category.video",
+      "NSLocalNetworkUsageDescription": "Anime Watcher uses your local network to discover and cast anime to Chromecast and Google TV devices.",
+      "NSBonjourServices": ["_googlecast._tcp"]
+    }
+  },
+  "windows": {
+    "displayName": "Anime Watcher",
+    "installDirName": "Anime Watcher"
+  },
+  "linux": {
+    "comment": "Native Netflix-style anime streaming app with embedded mpv and Chromecast",
+    "categories": ["AudioVideo", "Video", "Player"],
+    "webview": false,
+    "command": "aniwatch",
+    "formats": ["appimage"]
+  }
+}
