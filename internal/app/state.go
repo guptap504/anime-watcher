@@ -171,8 +171,10 @@ type App struct {
 	errorText       *ui.Signal[string]
 	mpvError        *ui.Signal[string]
 
-	mpvStatus *ui.Signal[mpv.Status]
-	volume    *ui.Signal[float64]
+	mpvStatus   *ui.Signal[mpv.Status]
+	volume      *ui.Signal[float64]
+	autoNext    *ui.Signal[bool]
+	autoNextSec *ui.Signal[int]
 
 	// Chromecast state
 	castDialogOpen  *ui.Signal[bool]
@@ -201,6 +203,7 @@ type App struct {
 	autoFailoverCount int
 	lastSavedPos      float64
 	hudCancel         func()
+	autoNextCancel    func()
 
 	searchGen atomic.Uint64
 	epGen     atomic.Uint64
@@ -322,6 +325,8 @@ func New(opts Options) *App {
 		mpvError:            ui.NewSignal(""),
 		mpvStatus:           ui.NewSignal(mpv.Status{Volume: 100, SubVisible: true}),
 		volume:              ui.NewSignal(100.0),
+		autoNext:            ui.NewSignal(true),
+		autoNextSec:         ui.NewSignal(0),
 		castDialogOpen:      ui.NewSignal(false),
 		castDevices:         ui.NewSignalFunc[[]cast.Device](nil, nil),
 		castDiscovering:     ui.NewSignal(false),
@@ -386,6 +391,7 @@ func (a *App) StartBackground() {
 // Shutdown persists live watch progress, stops background loops, and shuts down libmpv & Chromecast.
 func (a *App) Shutdown() {
 	a.stopOnce.Do(func() {
+		a.cancelAutoNext()
 		a.FlushLiveProgress()
 		a.cancelBase()
 		close(a.stopCh)
@@ -470,6 +476,9 @@ func (a *App) periodicLoop() {
 // --- Navigation Actions ---
 
 func (a *App) Navigate(p Page) {
+	if p != PageWatch {
+		a.cancelAutoNext()
+	}
 	if p != PageWatch && p != PageSearch {
 		a.lastBrowsePage = p
 	}
@@ -488,6 +497,7 @@ func (a *App) Navigate(p Page) {
 }
 
 func (a *App) BackFromWatch() {
+	a.cancelAutoNext()
 	if a.fullscreen.Peek() {
 		a.ExitFullscreen()
 	}
@@ -1331,6 +1341,15 @@ func (a *App) applyMpvStatus(st mpv.Status) {
 			a.errorText.Set(fmt.Sprintf("mpv failed to play stream (error %d). Try another server.", st.LastError))
 		}
 	}
+
+	// Trigger Netflix-style 5s Auto-Play Next countdown when local episode reaches EOF.
+	if st.EOF && !prev.EOF && !a.isCasting() && a.autoNext.Peek() && a.page.Peek() == PageWatch {
+		if epIdx >= 0 && epIdx+1 < len(eps) {
+			a.startAutoNextCountdown()
+		}
+	} else if !st.EOF && a.autoNextSec.Peek() > 0 {
+		a.cancelAutoNext()
+	}
 }
 
 // FlushLiveProgress writes the current episode playback position to disk synchronously.
@@ -1502,6 +1521,7 @@ func (a *App) ResumeHistory(h history.Entry) {
 }
 
 func (a *App) SelectEpisode(idx int) {
+	a.cancelAutoNext()
 	item := a.currentAnime.Peek()
 	eps := a.episodes.Peek()
 	if item == nil || idx < 0 || idx >= len(eps) {
@@ -1527,16 +1547,71 @@ func (a *App) SelectEpisode(idx int) {
 }
 
 func (a *App) PrevEpisode() {
-	if idx := a.selectedEp.Peek(); idx > 0 {
-		a.SelectEpisode(idx - 1)
+	idx := a.selectedEp.Peek()
+	if idx <= 0 {
+		return
 	}
+	if a.isCasting() && a.castStatus.Peek().QueueLen > 1 && a.cast.QueuePrev() == nil {
+		return
+	}
+	a.SelectEpisode(idx - 1)
 }
 
 func (a *App) NextEpisode() {
 	idx := a.selectedEp.Peek()
 	eps := a.episodes.Peek()
-	if idx >= 0 && idx+1 < len(eps) {
-		a.SelectEpisode(idx + 1)
+	if idx < 0 || idx+1 >= len(eps) {
+		return
+	}
+	if a.isCasting() && a.castStatus.Peek().QueueLen > 1 && a.cast.QueueNext() == nil {
+		return
+	}
+	a.SelectEpisode(idx + 1)
+}
+
+// ToggleAutoNext toggles automatic next-episode playback for both local playback and Chromecast queues.
+func (a *App) ToggleAutoNext() {
+	next := !a.autoNext.Peek()
+	a.autoNext.Set(next)
+	if !next {
+		a.cancelAutoNext()
+	}
+}
+
+func (a *App) startAutoNextCountdown() {
+	a.cancelAutoNext()
+	a.autoNextSec.Set(5)
+	a.scheduleAutoNextTick(5)
+}
+
+func (a *App) scheduleAutoNextTick(rem int) {
+	if a.uiCtx == nil {
+		return
+	}
+	a.autoNextCancel = a.uiCtx.After(time.Second, func() {
+		if a.autoNextSec.Peek() == 0 || !a.autoNext.Peek() || a.page.Peek() != PageWatch {
+			a.autoNextSec.Set(0)
+			return
+		}
+		next := rem - 1
+		if next <= 0 {
+			a.autoNextSec.Set(0)
+			a.autoNextCancel = nil
+			a.NextEpisode()
+			return
+		}
+		a.autoNextSec.Set(next)
+		a.scheduleAutoNextTick(next)
+	})
+}
+
+func (a *App) cancelAutoNext() {
+	if a.autoNextCancel != nil {
+		a.autoNextCancel()
+		a.autoNextCancel = nil
+	}
+	if a.autoNextSec.Peek() != 0 {
+		a.autoNextSec.Set(0)
 	}
 }
 

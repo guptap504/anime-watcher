@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -26,6 +28,8 @@ type Status struct {
 	SubActive      bool
 	HasSubTrack    bool
 	MediaSessionID int
+	CurrentEpisode string
+	QueueLen       int
 	LastError      string
 }
 
@@ -35,6 +39,9 @@ type Controller interface {
 	Connect(ctx context.Context, dev Device) error
 	Disconnect() error
 	Load(ctx context.Context, st miruro.PlayableStream, title, subtitle, coverURL string, startSec float64) error
+	LoadQueue(ctx context.Context, items []QueueItem, startIdx int, startSec float64, expectSubs bool, resolver ResolveEpisodeFunc) error
+	QueueNext() error
+	QueuePrev() error
 	Play() error
 	Pause() error
 	TogglePause() error
@@ -63,6 +70,7 @@ type Client struct {
 	status          Status
 	statusUpdatedAt time.Time
 	launchWaitCh    chan string
+	itemIDToEpisode map[int]string
 }
 
 // NewClient creates a new Chromecast controller.
@@ -277,11 +285,140 @@ func (c *Client) Load(ctx context.Context, st miruro.PlayableStream, title, subt
 	c.status.CurrentTime = max(0.0, startSec)
 	c.status.HasSubTrack = hasSubs
 	c.status.SubActive = hasSubs
+	c.status.CurrentEpisode = ""
+	c.status.QueueLen = 1
 	c.status.LastError = ""
+	c.itemIDToEpisode = nil
 	c.statusUpdatedAt = time.Now()
 	c.mu.Unlock()
 
 	return c.sendJSON(tid, nsMedia, payload)
+}
+
+// LoadQueue loads a windowed series queue (up to 25 episodes around startIdx) onto Chromecast
+// using Cast v2 QUEUE_LOAD so the TV auto-advances and supports Next/Prev Track from TV/phone remotes.
+func (c *Client) LoadQueue(ctx context.Context, items []QueueItem, startIdx int, startSec float64, expectSubs bool, resolver ResolveEpisodeFunc) error {
+	c.mu.Lock()
+	connected := c.status.Connected
+	dev := c.status.Device
+	tid := c.transportID
+	c.mu.Unlock()
+
+	if !connected || tid == "" {
+		return fmt.Errorf("not connected to a Chromecast device")
+	}
+	if len(items) == 0 {
+		return fmt.Errorf("empty cast queue")
+	}
+	if startIdx < 0 || startIdx >= len(items) {
+		startIdx = 0
+	}
+
+	// Keep Cast JSON payload compact even for 1000-episode shows: 2 previous + current + 22 upcoming.
+	winStart := max(0, startIdx-2)
+	winEnd := min(len(items), startIdx+23)
+	window := items[winStart:winEnd]
+	relStartIdx := startIdx - winStart
+
+	base, err := c.proxy.SetQueue(dev.Host, window, resolver)
+	if err != nil {
+		return err
+	}
+
+	queueItems := make([]map[string]any, 0, len(window))
+	for i, it := range window {
+		epPath := url.PathEscape(it.Episode)
+		mediaURL := base + "/ep/" + epPath + "/master.m3u8"
+		subURL := base + "/ep/" + epPath + "/subs.vtt"
+
+		metadata := map[string]any{
+			"metadataType": 0,
+			"title":        it.Title,
+		}
+		if it.Subtitle != "" {
+			metadata["subtitle"] = it.Subtitle
+		}
+		if it.CoverURL != "" {
+			metadata["images"] = []map[string]any{{"url": it.CoverURL}}
+		}
+
+		contentType := "application/x-mpegurl"
+		if it.Stream != nil && !it.Stream.IsHLS {
+			contentType = "video/mp4"
+		}
+
+		media := map[string]any{
+			"contentId":   mediaURL,
+			"contentType": contentType,
+			"streamType":  "BUFFERED",
+			"metadata":    metadata,
+		}
+		if expectSubs {
+			media["tracks"] = []map[string]any{{
+				"trackId":          1,
+				"type":             "TEXT",
+				"subtype":          "SUBTITLES",
+				"trackContentId":   subURL,
+				"trackContentType": "text/vtt",
+				"name":             "English",
+				"language":         "en-US",
+			}}
+			media["textTrackStyle"] = map[string]any{
+				"backgroundColor": "#00000080",
+				"foregroundColor": "#FFFFFFFF",
+				"edgeType":        "OUTLINE",
+				"edgeColor":       "#000000FF",
+				"fontScale":       1.1,
+			}
+		}
+
+		qItem := map[string]any{
+			"media":       media,
+			"autoplay":    true,
+			"preloadTime": 20,
+			"customData":  map[string]any{"episode": it.Episode},
+		}
+		if i == relStartIdx && startSec > 0 {
+			qItem["startTime"] = startSec
+		}
+		if expectSubs {
+			qItem["activeTrackIds"] = []int{1}
+		}
+		queueItems = append(queueItems, qItem)
+	}
+
+	payload := map[string]any{
+		"type":       "QUEUE_LOAD",
+		"requestId":  c.nextReqID(),
+		"items":      queueItems,
+		"startIndex": relStartIdx,
+		"repeatMode": "REPEAT_OFF",
+	}
+
+	c.mu.Lock()
+	c.status.PlayerState = "BUFFERING"
+	c.status.IdleReason = ""
+	c.status.CurrentTime = max(0.0, startSec)
+	c.status.HasSubTrack = expectSubs
+	c.status.SubActive = expectSubs
+	c.status.CurrentEpisode = window[relStartIdx].Episode
+	c.status.QueueLen = len(window)
+	c.status.LastError = ""
+	c.itemIDToEpisode = make(map[int]string)
+	c.statusUpdatedAt = time.Now()
+	c.mu.Unlock()
+
+	return c.sendJSON(tid, nsMedia, payload)
+}
+
+// QueueNext advances Chromecast's native media queue by one episode.
+func (c *Client) QueueNext() error {
+	return c.sendMediaCommand("QUEUE_UPDATE", map[string]any{"jump": 1})
+}
+
+// QueuePrev steps Chromecast's native media queue back by one episode.
+func (c *Client) QueuePrev() error {
+	return c.sendMediaCommand("QUEUE_UPDATE", map[string]any{"jump": -1})
 }
 
 func (c *Client) Play() error {
@@ -587,13 +724,24 @@ func (c *Client) handleMediaStatus(payload string) {
 	var resp struct {
 		Status []struct {
 			MediaSessionID int     `json:"mediaSessionId"`
+			CurrentItemID  int     `json:"currentItemId"`
 			PlayerState    string  `json:"playerState"`
 			IdleReason     string  `json:"idleReason"`
 			CurrentTime    float64 `json:"currentTime"`
 			ActiveTrackIDs []int   `json:"activeTrackIds"`
 			Media          *struct {
-				Duration float64 `json:"duration"`
+				ContentID string  `json:"contentId"`
+				Duration  float64 `json:"duration"`
 			} `json:"media"`
+			Items []struct {
+				ItemID     int `json:"itemId"`
+				CustomData *struct {
+					Episode string `json:"episode"`
+				} `json:"customData"`
+				Media *struct {
+					ContentID string `json:"contentId"`
+				} `json:"media"`
+			} `json:"items"`
 		} `json:"status"`
 	}
 	if err := json.Unmarshal([]byte(payload), &resp); err != nil || len(resp.Status) == 0 {
@@ -611,11 +759,54 @@ func (c *Client) handleMediaStatus(payload string) {
 	}
 	c.status.IdleReason = ms.IdleReason
 	c.status.CurrentTime = ms.CurrentTime
-	if ms.Media != nil && ms.Media.Duration > 0 {
-		c.status.Duration = ms.Media.Duration
+	if ms.Media != nil {
+		if ms.Media.Duration > 0 {
+			c.status.Duration = ms.Media.Duration
+		}
+		if ep := episodeFromProxyURL(ms.Media.ContentID); ep != "" {
+			c.status.CurrentEpisode = ep
+		}
+	}
+	if len(ms.Items) > 0 {
+		if c.itemIDToEpisode == nil {
+			c.itemIDToEpisode = make(map[int]string)
+		}
+		for _, it := range ms.Items {
+			ep := ""
+			if it.CustomData != nil && it.CustomData.Episode != "" {
+				ep = it.CustomData.Episode
+			} else if it.Media != nil {
+				ep = episodeFromProxyURL(it.Media.ContentID)
+			}
+			if it.ItemID > 0 && ep != "" {
+				c.itemIDToEpisode[it.ItemID] = ep
+			}
+		}
+	}
+	if ms.CurrentItemID > 0 {
+		if ep, ok := c.itemIDToEpisode[ms.CurrentItemID]; ok && ep != "" {
+			c.status.CurrentEpisode = ep
+		}
 	}
 	if c.status.HasSubTrack {
 		c.status.SubActive = len(ms.ActiveTrackIDs) > 0
 	}
 	c.statusUpdatedAt = time.Now()
+}
+
+func episodeFromProxyURL(contentID string) string {
+	idx := strings.Index(contentID, "/ep/")
+	if idx < 0 {
+		return ""
+	}
+	rest := contentID[idx+len("/ep/"):]
+	slash := strings.IndexByte(rest, '/')
+	if slash <= 0 {
+		return ""
+	}
+	ep, err := url.PathUnescape(rest[:slash])
+	if err != nil {
+		return rest[:slash]
+	}
+	return ep
 }

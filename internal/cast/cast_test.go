@@ -2,11 +2,13 @@ package cast
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"aniwatch-mygo/internal/miruro"
@@ -198,9 +200,53 @@ func TestReceiverAndMediaStatusParsing(t *testing.T) {
 		t.Fatalf("expected muted=true vol=65, got %+v", st)
 	}
 
-	c.handleMediaStatus(`{"type":"MEDIA_STATUS","status":[{"mediaSessionId":7,"playerState":"PAUSED","currentTime":125.5,"activeTrackIds":[1],"media":{"duration":1440.0}}]}`)
+	c.handleMediaStatus(`{"type":"MEDIA_STATUS","status":[{"mediaSessionId":7,"currentItemId":2,"playerState":"PAUSED","currentTime":125.5,"activeTrackIds":[1],"media":{"contentId":"http://192.168.1.9:9999/s/tok/ep/6/master.m3u8","duration":1440.0},"items":[{"itemId":1,"customData":{"episode":"5"}},{"itemId":2,"customData":{"episode":"6"}}]}]}`)
 	st = c.Status()
-	if st.MediaSessionID != 7 || st.PlayerState != "PAUSED" || st.CurrentTime != 125.5 || st.Duration != 1440.0 || !st.SubActive {
+	if st.MediaSessionID != 7 || st.PlayerState != "PAUSED" || st.CurrentTime != 125.5 || st.Duration != 1440.0 || !st.SubActive || st.CurrentEpisode != "6" {
 		t.Fatalf("unexpected media status: %+v", st)
+	}
+}
+
+func TestProxyLazyEpisodeResolutionAndEmptySubsFallback(t *testing.T) {
+	var resolveCalls atomic.Int32
+	p := NewProxy(nil)
+	p.httpClient = &http.Client{
+		Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: 200,
+				Header:     http.Header{"Content-Type": []string{"application/vnd.apple.mpegurl"}},
+				Body:       io.NopCloser(strings.NewReader("#EXTM3U\n#EXTINF:5.0,\nseg1.ts\n")),
+			}, nil
+		}),
+	}
+	p.activeToken = "qtok"
+	p.epStreams = map[string]miruro.PlayableStream{}
+	p.epSubVTT = map[string]string{}
+	p.epFlights = map[string]*resolveFlight{}
+	p.epResolver = func(_ context.Context, ep string) (miruro.PlayableStream, error) {
+		resolveCalls.Add(1)
+		return miruro.PlayableStream{
+			URL:   "https://cdn.test/ep" + ep + "/index.m3u8",
+			IsHLS: true,
+		}, nil
+	}
+
+	// First request for ep 2 resolves lazily and rewrites segment under /s/qtok/ep/2/proxy?u=...
+	req := httptest.NewRequest(http.MethodGet, "http://192.168.1.9:9999/s/qtok/ep/2/master.m3u8", nil)
+	rec := httptest.NewRecorder()
+	p.handle(rec, req)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "/s/qtok/ep/2/proxy?u=") {
+		t.Fatalf("lazy master failed: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Second request (subs.vtt for ep 2) hits cached stream (0 extra resolve calls) and returns valid empty WebVTT.
+	reqSub := httptest.NewRequest(http.MethodGet, "http://192.168.1.9:9999/s/qtok/ep/2/subs.vtt", nil)
+	recSub := httptest.NewRecorder()
+	p.handle(recSub, reqSub)
+	if recSub.Code != 200 || !strings.HasPrefix(recSub.Body.String(), "WEBVTT") {
+		t.Fatalf("empty subs fallback failed: code=%d body=%q", recSub.Code, recSub.Body.String())
+	}
+	if resolveCalls.Load() != 1 {
+		t.Fatalf("expected exactly 1 lazy resolve call, got %d", resolveCalls.Load())
 	}
 }

@@ -219,7 +219,7 @@ func (a *App) viewVideoStage() {
 		Focusable().
 		Style(
 			s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinHeight(0),
-			s.Background(colStageBg), s.Overflow(s.Clip),
+			s.Position(s.Relative), s.Background(colStageBg), s.Overflow(s.Clip),
 			s.Align(s.Center), s.Justify(s.Center),
 			s.Cursor(func() s.CursorShape {
 				if a.fullscreen.Get() && !a.hudVisible.Get() {
@@ -264,6 +264,35 @@ func (a *App) viewVideoStage() {
 				)
 			},
 		)
+
+		// Netflix-style "Up Next" floating countdown card for local playback
+		ui.Show(func() bool { return a.autoNextSec.Get() > 0 }, func() {
+			ui.Column().
+				Style(
+					s.Position(s.Absolute), s.Right(24), s.Bottom(24), s.ZIndex(12),
+					s.Width(310), s.Background(colHudBg), s.Radius(12),
+					s.BorderWidth(1), s.BorderColor(colBorder), s.Padding(16), s.Gap(10),
+					s.Shadow(cardShadow),
+				).
+				Children(func() {
+					ui.Text(func() string {
+						idx := a.selectedEp.Get()
+						eps := a.episodes.Get()
+						if idx >= 0 && idx+1 < len(eps) {
+							return fmt.Sprintf("Up Next: Episode %s in %ds", eps[idx+1], a.autoNextSec.Get())
+						}
+						return fmt.Sprintf("Next Episode in %ds", a.autoNextSec.Get())
+					}).Style(stHeading)
+					ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+						ui.Button("▶ Play Now").
+							Style(stBtnWhite, s.Padding(6, 14), s.FontSize(12.5)).
+							OnClick(func() { a.NextEpisode() })
+						ui.Button("Cancel").
+							Style(stBtnSecondary).
+							OnClick(func() { a.cancelAutoNext() })
+					})
+				})
+		})
 	})
 }
 
@@ -520,6 +549,20 @@ func (a *App) viewControlButtonsRow() {
 				Style(stBtnGhost).
 				OnClick(func() { a.NextServer() })
 		})
+
+		// Auto-Next toggle
+		ui.Button(func() string {
+			if a.autoNext.Get() {
+				return "Auto-Next"
+			}
+			return "Auto Off"
+		}).
+			Label("Toggle auto-play next episode").
+			Style(
+				stBtnGhost,
+				s.When(a.autoNext, stBtnSecondary),
+			).
+			OnClick(func() { a.ToggleAutoNext() })
 
 		// CC subtitle toggle
 		ui.Button(func() string {

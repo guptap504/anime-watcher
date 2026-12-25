@@ -56,6 +56,9 @@ type fakeCast struct {
 	status      cast.Status
 	loaded      []miruro.PlayableStream
 	loadedStart []float64
+	queuedItems [][]cast.QueueItem
+	queueNexts  int
+	queuePrevs  int
 	seeks       []float64
 	volumes     []float64
 	toggles     int
@@ -84,10 +87,31 @@ func (f *fakeCast) Load(_ context.Context, st miruro.PlayableStream, _, _, _ str
 	f.status.MediaSessionID = 42
 	f.status.CurrentTime = startSec
 	f.status.Duration = 1440
+	f.status.QueueLen = 1
 	f.status.HasSubTrack = st.SubURL != ""
 	f.status.SubActive = st.SubURL != ""
 	return nil
 }
+func (f *fakeCast) LoadQueue(_ context.Context, items []cast.QueueItem, startIdx int, startSec float64, expectSubs bool, _ cast.ResolveEpisodeFunc) error {
+	f.queuedItems = append(f.queuedItems, items)
+	if startIdx >= 0 && startIdx < len(items) && items[startIdx].Stream != nil {
+		f.loaded = append(f.loaded, *items[startIdx].Stream)
+	}
+	f.loadedStart = append(f.loadedStart, startSec)
+	f.status.PlayerState = "PLAYING"
+	f.status.MediaSessionID = 42
+	f.status.CurrentTime = startSec
+	f.status.Duration = 1440
+	f.status.QueueLen = len(items)
+	if startIdx >= 0 && startIdx < len(items) {
+		f.status.CurrentEpisode = items[startIdx].Episode
+	}
+	f.status.HasSubTrack = expectSubs
+	f.status.SubActive = expectSubs
+	return nil
+}
+func (f *fakeCast) QueueNext() error { f.queueNexts++; return nil }
+func (f *fakeCast) QueuePrev() error { f.queuePrevs++; return nil }
 func (f *fakeCast) Play() error  { f.status.PlayerState = "PLAYING"; return nil }
 func (f *fakeCast) Pause() error { f.status.PlayerState = "PAUSED"; return nil }
 func (f *fakeCast) TogglePause() error {
@@ -584,15 +608,15 @@ func TestHeadlessChromecastPickerHandoffAndControls(t *testing.T) {
 		t.Fatalf("expected Cast picker dialog with Living Room TV, open=%v texts=%v", a.castDialogOpen.Peek(), tester.Texts())
 	}
 
-	// Click Living Room TV -> pauses local libmpv and loads stream on Chromecast at 150s.
+	// Click Living Room TV -> pauses local libmpv and loads full Cast Media Queue starting at Ep 1 @ 150s.
 	if err := tester.Click("Cast to Living Room TV"); err != nil {
 		t.Fatalf("click Living Room TV: %v", err)
 	}
 	if !a.castStatus.Peek().Connected || a.castDialogOpen.Peek() {
 		t.Fatalf("expected connected and dialog closed: status=%+v open=%v", a.castStatus.Peek(), a.castDialogOpen.Peek())
 	}
-	if len(fc.loaded) != 1 || fc.loadedStart[0] != 150.0 {
-		t.Fatalf("expected Chromecast Load at 150s, got loaded=%d starts=%v", len(fc.loaded), fc.loadedStart)
+	if len(fc.queuedItems) != 1 || len(fc.queuedItems[0]) != 2 || fc.loadedStart[0] != 150.0 {
+		t.Fatalf("expected Cast LoadQueue with 2 episodes at 150s, got queues=%d starts=%v", len(fc.queuedItems), fc.loadedStart)
 	}
 	if len(fm.pausedCalls) == 0 || !fm.pausedCalls[len(fm.pausedCalls)-1] {
 		t.Fatalf("expected local libmpv paused when casting started")
@@ -601,16 +625,30 @@ func TestHeadlessChromecastPickerHandoffAndControls(t *testing.T) {
 		t.Fatalf("expected Casting stage card, got texts: %v", tester.Texts())
 	}
 
-	// Playback controls route to Chromecast instead of local libmpv.
+	// Playback controls & Next Episode route to Chromecast queue.
 	a.TogglePause()
 	a.SeekRel(30)
 	a.ToggleMute()
 	a.ToggleSub()
-	if fc.toggles != 1 || len(fc.seeks) != 1 || fc.seeks[0] != 180.0 || fc.mutes != 1 || fc.subs != 1 {
-		t.Fatalf("controls did not route to Cast: toggles=%d seeks=%v mutes=%d subs=%d", fc.toggles, fc.seeks, fc.mutes, fc.subs)
+	a.NextEpisode()
+	if fc.toggles != 1 || len(fc.seeks) != 1 || fc.seeks[0] != 180.0 || fc.mutes != 1 || fc.subs != 1 || fc.queueNexts != 1 {
+		t.Fatalf("controls did not route to Cast: toggles=%d seeks=%v mutes=%d subs=%d qnext=%d",
+			fc.toggles, fc.seeks, fc.mutes, fc.subs, fc.queueNexts)
 	}
 	if fm.togglePauses != 0 || len(fm.seeksRel) != 0 {
 		t.Fatalf("local mpv should not receive commands while casting")
+	}
+
+	// Simulate TV advancing the queue to Episode 2 (via auto-next or TV/phone remote) -> app syncs selectedEp & history!
+	cs := fc.Status()
+	cs.CurrentEpisode = "2"
+	cs.CurrentTime = 180.0
+	a.applyCastStatus(cs)
+	if a.selectedEp.Peek() != 1 {
+		t.Fatalf("expected selectedEp synced to 1 (Ep 2), got %d", a.selectedEp.Peek())
+	}
+	if h := a.historyEntries.Peek(); len(h) == 0 || h[0].Episode != "2" {
+		t.Fatalf("expected history updated to Ep 2 when TV advanced queue, got %+v", h)
 	}
 
 	// Stop Casting hands playback back to local libmpv at 180s.
@@ -628,5 +666,41 @@ func TestHeadlessChromecastPickerHandoffAndControls(t *testing.T) {
 	}
 	if ow := tester.OwnedWrites(); len(ow) != 0 {
 		t.Fatalf("unexpected owned writes: %v", ow)
+	}
+}
+
+func TestHeadlessLocalAutoNextCountdownAndCancel(t *testing.T) {
+	fm := &fakeMPV{}
+	a := newTestApp(fm, WindowHooks{})
+	a.page.Set(PageWatch)
+	a.currentAnime.Set(&miruro.AnimeItem{ID: "show1", Title: "Frieren"})
+	a.episodes.Set([]string{"1", "2", "3"})
+	a.selectedEp.Set(0)
+	a.mpvStatus.Set(mpv.Status{Ready: true, FileLoaded: true, HasFrame: true, TimePos: 1438, Duration: 1440})
+
+	tester := ui.NewTester(a.View, DefaultWinW, DefaultWinH)
+	defer tester.Close()
+
+	// Episode 1 reaches EOF -> 5s Up Next countdown starts.
+	a.applyMpvStatus(mpv.Status{Ready: true, FileLoaded: true, HasFrame: true, EOF: true, TimePos: 1440, Duration: 1440})
+	tester.Frame()
+	if a.autoNextSec.Peek() != 5 || !tester.HasText("Up Next: Episode 2 in 5s") {
+		t.Fatalf("expected 5s Up Next card, sec=%d texts=%v", a.autoNextSec.Peek(), tester.Texts())
+	}
+
+	// Cancel aborts countdown cleanly.
+	if err := tester.Click("Cancel"); err != nil {
+		t.Fatalf("click Cancel: %v", err)
+	}
+	if a.autoNextSec.Peek() != 0 || a.selectedEp.Peek() != 0 {
+		t.Fatalf("expected countdown cancelled, sec=%d ep=%d", a.autoNextSec.Peek(), a.selectedEp.Peek())
+	}
+
+	// Restart EOF and let 5 seconds elapse -> auto-advances to Episode 2!
+	a.mpvStatus.Set(mpv.Status{Ready: true, FileLoaded: true, HasFrame: true, EOF: false, TimePos: 1439, Duration: 1440})
+	a.applyMpvStatus(mpv.Status{Ready: true, FileLoaded: true, HasFrame: true, EOF: true, TimePos: 1440, Duration: 1440})
+	tester.Advance(5200 * time.Millisecond)
+	if a.selectedEp.Peek() != 1 || a.autoNextSec.Peek() != 0 {
+		t.Fatalf("expected auto-advance to Episode 2 (idx 1), got ep=%d sec=%d", a.selectedEp.Peek(), a.autoNextSec.Peek())
 	}
 }

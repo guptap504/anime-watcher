@@ -21,8 +21,26 @@ const proxyUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/53
 // FetchFallbackFunc optionally falls back to curl-impersonate if an upstream CDN blocks Go's TLS stack.
 type FetchFallbackFunc func(ctx context.Context, targetURL, referer, origin string) ([]byte, int, error)
 
-// Proxy serves an active miruro.cx HLS/MP4 stream and WebVTT subtitles over the local LAN
-// with CORS headers and upstream Referer/Origin injection so Chromecast can play them directly.
+// ResolveEpisodeFunc lazily resolves a playable miruro stream for a queued episode on demand.
+type ResolveEpisodeFunc func(ctx context.Context, episode string) (miruro.PlayableStream, error)
+
+// QueueItem describes one episode in a Chromecast media queue.
+type QueueItem struct {
+	Episode  string
+	Title    string
+	Subtitle string
+	CoverURL string
+	Stream   *miruro.PlayableStream // pre-resolved for initial episode; nil for future episodes resolved lazily
+}
+
+type resolveFlight struct {
+	done chan struct{}
+	st   miruro.PlayableStream
+	err  error
+}
+
+// Proxy serves active single-item or multi-episode queued miruro.cx streams and WebVTT subtitles
+// over the local LAN with CORS headers and upstream Referer/Origin injection.
 type Proxy struct {
 	mu           sync.RWMutex
 	ln           net.Listener
@@ -32,8 +50,15 @@ type Proxy struct {
 	activeStream miruro.PlayableStream
 	cachedSubVTT string
 	subLoaded    bool
-	httpClient   *http.Client
-	fallback     FetchFallbackFunc
+
+	// Per-episode lazy resolution state for queued series casting.
+	epStreams  map[string]miruro.PlayableStream
+	epSubVTT   map[string]string
+	epResolver ResolveEpisodeFunc
+	epFlights  map[string]*resolveFlight
+
+	httpClient *http.Client
+	fallback   FetchFallbackFunc
 }
 
 // NewProxy creates a LAN proxy (lazy-started on Start).
@@ -99,8 +124,7 @@ func (p *Proxy) Port() int {
 	return p.port
 }
 
-// SetStream registers stream as the active proxied media and returns the LAN media URL & optional subtitle URL
-// reachable from targetHost (the Chromecast's IP).
+// SetStream registers a single stream as the active proxied media and returns the LAN URLs.
 func (p *Proxy) SetStream(targetHost string, st miruro.PlayableStream) (mediaURL, subURL, contentType string, err error) {
 	if err := p.Start(); err != nil {
 		return "", "", "", err
@@ -116,6 +140,10 @@ func (p *Proxy) SetStream(targetHost string, st miruro.PlayableStream) (mediaURL
 	p.activeStream = st
 	p.cachedSubVTT = ""
 	p.subLoaded = false
+	p.epStreams = nil
+	p.epSubVTT = nil
+	p.epResolver = nil
+	p.epFlights = nil
 	port := p.port
 	p.mu.Unlock()
 
@@ -133,6 +161,40 @@ func (p *Proxy) SetStream(targetHost string, st miruro.PlayableStream) (mediaURL
 	return mediaURL, subURL, contentType, nil
 }
 
+// SetQueue registers a multi-episode queue session with lazy on-demand episode resolution.
+// Returns the session base URL (http://<lan-ip>:<port>/s/<tok>).
+func (p *Proxy) SetQueue(targetHost string, items []QueueItem, resolver ResolveEpisodeFunc) (string, error) {
+	if err := p.Start(); err != nil {
+		return "", err
+	}
+	lanIP, err := ResolveLANIP(targetHost)
+	if err != nil {
+		return "", err
+	}
+	tok := randomToken()
+
+	streams := make(map[string]miruro.PlayableStream, len(items))
+	for _, it := range items {
+		if it.Stream != nil && it.Episode != "" {
+			streams[it.Episode] = *it.Stream
+		}
+	}
+
+	p.mu.Lock()
+	p.activeToken = tok
+	p.activeStream = miruro.PlayableStream{}
+	p.cachedSubVTT = ""
+	p.subLoaded = false
+	p.epStreams = streams
+	p.epSubVTT = make(map[string]string)
+	p.epResolver = resolver
+	p.epFlights = make(map[string]*resolveFlight)
+	port := p.port
+	p.mu.Unlock()
+
+	return fmt.Sprintf("http://%s:%d/s/%s", lanIP, port, tok), nil
+}
+
 // ResolveLANIP finds the local IPv4 address used to route packets to targetHost.
 func ResolveLANIP(targetHost string) (string, error) {
 	if targetHost != "" {
@@ -144,7 +206,6 @@ func ResolveLANIP(targetHost string) (string, error) {
 			}
 		}
 	}
-	// Fallback: inspect active non-loopback IPv4 interfaces.
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		return "", err
@@ -166,7 +227,6 @@ func ResolveLANIP(targetHost string) (string, error) {
 }
 
 func (p *Proxy) handle(w http.ResponseWriter, r *http.Request) {
-	// Chromecast receiver requires CORS headers on every response.
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
 	w.Header().Set("Access-Control-Allow-Headers", "*")
@@ -181,18 +241,20 @@ func (p *Proxy) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Expected path: /s/<token>/<endpoint>
+	// Expected paths:
+	//   /s/<token>/master.m3u8 | proxy | subs.vtt
+	//   /s/<token>/ep/<ep>/master.m3u8 | proxy | subs.vtt
 	path := strings.TrimPrefix(r.URL.Path, "/s/")
 	parts := strings.SplitN(path, "/", 2)
 	if len(parts) != 2 {
 		http.NotFound(w, r)
 		return
 	}
-	tok, endpoint := parts[0], parts[1]
+	tok, rest := parts[0], parts[1]
 
 	p.mu.RLock()
 	activeTok := p.activeToken
-	st := p.activeStream
+	singleStream := p.activeStream
 	p.mu.RUnlock()
 
 	if tok == "" || tok != activeTok {
@@ -200,27 +262,108 @@ func (p *Proxy) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	baseURL := "http://" + r.Host + "/s/" + tok
+	if strings.HasPrefix(rest, "ep/") {
+		epRest := strings.TrimPrefix(rest, "ep/")
+		epParts := strings.SplitN(epRest, "/", 2)
+		if len(epParts) != 2 || epParts[0] == "" {
+			http.NotFound(w, r)
+			return
+		}
+		ep, endpoint := epParts[0], epParts[1]
+		st, err := p.getOrResolveEpisode(r.Context(), ep)
+		if err != nil {
+			http.Error(w, "failed to resolve episode "+ep+": "+err.Error(), http.StatusBadGateway)
+			return
+		}
+		epBaseURL := "http://" + r.Host + "/s/" + tok + "/ep/" + url.PathEscape(ep)
+		switch endpoint {
+		case "master.m3u8":
+			p.serveMaster(w, r, epBaseURL, st)
+		case "proxy":
+			target := r.URL.Query().Get("u")
+			if target == "" {
+				http.Error(w, "missing u parameter", http.StatusBadRequest)
+				return
+			}
+			p.serveProxied(w, r, epBaseURL, target, st)
+		case "subs.vtt":
+			p.serveEpisodeSubtitles(w, r, ep, st)
+		default:
+			http.NotFound(w, r)
+		}
+		return
+	}
 
-	switch endpoint {
+	baseURL := "http://" + r.Host + "/s/" + tok
+	switch rest {
 	case "master.m3u8":
-		p.serveMaster(w, r, baseURL, st)
+		p.serveMaster(w, r, baseURL, singleStream)
 	case "proxy":
 		target := r.URL.Query().Get("u")
 		if target == "" {
 			http.Error(w, "missing u parameter", http.StatusBadRequest)
 			return
 		}
-		p.serveProxied(w, r, baseURL, target, st)
+		p.serveProxied(w, r, baseURL, target, singleStream)
 	case "subs.vtt":
-		p.serveSubtitles(w, r, st)
+		p.serveSubtitles(w, r, singleStream)
 	default:
 		http.NotFound(w, r)
 	}
 }
 
+func (p *Proxy) getOrResolveEpisode(ctx context.Context, ep string) (miruro.PlayableStream, error) {
+	p.mu.Lock()
+	if st, ok := p.epStreams[ep]; ok && st.URL != "" {
+		p.mu.Unlock()
+		return st, nil
+	}
+	if fl, busy := p.epFlights[ep]; busy {
+		p.mu.Unlock()
+		select {
+		case <-fl.done:
+			return fl.st, fl.err
+		case <-ctx.Done():
+			return miruro.PlayableStream{}, ctx.Err()
+		}
+	}
+	resolver := p.epResolver
+	if resolver == nil {
+		p.mu.Unlock()
+		return miruro.PlayableStream{}, fmt.Errorf("episode %s not available", ep)
+	}
+	fl := &resolveFlight{done: make(chan struct{})}
+	if p.epFlights == nil {
+		p.epFlights = make(map[string]*resolveFlight)
+	}
+	p.epFlights[ep] = fl
+	p.mu.Unlock()
+
+	resCtx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	st, err := resolver(resCtx, ep)
+
+	p.mu.Lock()
+	fl.st = st
+	fl.err = err
+	if err == nil && st.URL != "" {
+		if p.epStreams == nil {
+			p.epStreams = make(map[string]miruro.PlayableStream)
+		}
+		p.epStreams[ep] = st
+	}
+	delete(p.epFlights, ep)
+	close(fl.done)
+	p.mu.Unlock()
+
+	return st, err
+}
+
 func (p *Proxy) serveMaster(w http.ResponseWriter, r *http.Request, baseURL string, st miruro.PlayableStream) {
-	// If stream has a separate audio playlist, synthesize a clean HLS master playlist for Chromecast!
+	if !st.IsHLS {
+		p.serveProxied(w, r, baseURL, st.URL, st)
+		return
+	}
 	if st.AudioURL != "" {
 		audioProxy := baseURL + "/proxy?u=" + url.QueryEscape(st.AudioURL)
 		videoProxy := baseURL + "/proxy?u=" + url.QueryEscape(st.URL)
@@ -246,7 +389,6 @@ func (p *Proxy) serveMaster(w http.ResponseWriter, r *http.Request, baseURL stri
 		return
 	}
 
-	// Single-playlist HLS: fetch and rewrite segment/variant URIs directly.
 	p.serveProxied(w, r, baseURL, st.URL, st)
 }
 
@@ -298,7 +440,6 @@ func (p *Proxy) serveProxied(w http.ResponseWriter, r *http.Request, baseURL, ta
 		return
 	}
 
-	// Stream binary segment / MP4 directly with zero buffering overhead.
 	if ct != "" {
 		w.Header().Set("Content-Type", ct)
 	} else if strings.HasSuffix(strings.ToLower(targetURL), ".ts") {
@@ -346,7 +487,7 @@ func (p *Proxy) writePossiblyPlaylist(w http.ResponseWriter, r *http.Request, ba
 
 func (p *Proxy) serveSubtitles(w http.ResponseWriter, r *http.Request, st miruro.PlayableStream) {
 	if st.SubURL == "" {
-		http.NotFound(w, r)
+		writeEmptyVTT(w, r)
 		return
 	}
 	p.mu.RLock()
@@ -357,7 +498,7 @@ func (p *Proxy) serveSubtitles(w http.ResponseWriter, r *http.Request, st miruro
 	if !loaded {
 		raw, err := p.fetchBytes(r.Context(), st.SubURL, st.Referer, st.Origin)
 		if err != nil {
-			http.Error(w, "subtitle fetch failed", http.StatusBadGateway)
+			writeEmptyVTT(w, r)
 			return
 		}
 		vtt = ConvertToWebVTT(string(raw))
@@ -367,6 +508,40 @@ func (p *Proxy) serveSubtitles(w http.ResponseWriter, r *http.Request, st miruro
 		p.mu.Unlock()
 	}
 
+	writeVTT(w, r, vtt)
+}
+
+func (p *Proxy) serveEpisodeSubtitles(w http.ResponseWriter, r *http.Request, ep string, st miruro.PlayableStream) {
+	if st.SubURL == "" {
+		writeEmptyVTT(w, r)
+		return
+	}
+	p.mu.RLock()
+	vtt, ok := p.epSubVTT[ep]
+	p.mu.RUnlock()
+
+	if !ok {
+		raw, err := p.fetchBytes(r.Context(), st.SubURL, st.Referer, st.Origin)
+		if err != nil {
+			writeEmptyVTT(w, r)
+			return
+		}
+		vtt = ConvertToWebVTT(string(raw))
+		p.mu.Lock()
+		if p.epSubVTT == nil {
+			p.epSubVTT = make(map[string]string)
+		}
+		p.epSubVTT[ep] = vtt
+		p.mu.Unlock()
+	}
+	writeVTT(w, r, vtt)
+}
+
+func writeEmptyVTT(w http.ResponseWriter, r *http.Request) {
+	writeVTT(w, r, "WEBVTT\n\n")
+}
+
+func writeVTT(w http.ResponseWriter, r *http.Request, vtt string) {
 	w.Header().Set("Content-Type", "text/vtt; charset=utf-8")
 	w.Header().Set("Content-Length", fmt.Sprintf("%d", len(vtt)))
 	w.WriteHeader(http.StatusOK)
@@ -435,7 +610,6 @@ func RewriteM3U8(playlist, baseURL, proxyPrefix string) string {
 			continue
 		}
 		if strings.HasPrefix(line, "#") {
-			// Rewrite inline URI="..." attributes (e.g. #EXT-X-KEY, #EXT-X-MAP, #EXT-X-MEDIA).
 			if idx := strings.Index(line, `URI="`); idx >= 0 {
 				valStart := idx + len(`URI="`)
 				if endQ := strings.IndexByte(line[valStart:], '"'); endQ >= 0 {
