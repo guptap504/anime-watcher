@@ -23,7 +23,7 @@ Prebuilt installers and packages are published on [GitHub Releases](https://gith
 - **macOS (Apple Silicon & Intel):** `.dmg` disk image or `.app.zip` bundle
   - Requires `libmpv` (`brew install mpv`) and `curl-impersonate` (`brew install curl-impersonate`).
 - **Windows (x64):** `anime-watcher-setup-<version>-amd64.exe` NSIS installer (bundles `libmpv-2.dll`).
-- **Linux (x64):** `anime-watcher-<version>-linux-x86_64.AppImage` (self-updating AppImage; requires `libmpv2` installed via your package manager).
+- **Linux (x64):** `anime-watcher-<version>-linux-x86_64.AppImage` (self-updating AppImage; automatically installs `~/.local/share/applications/anime-watcher.desktop` and hicolor icons on launch; requires `libmpv2` installed via your package manager).
 
 ## Development
 

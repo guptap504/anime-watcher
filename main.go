@@ -12,6 +12,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"aniwatch-mygo/internal/app"
+	"aniwatch-mygo/internal/desktop"
 	"aniwatch-mygo/internal/history"
 	"aniwatch-mygo/internal/miruro"
 	"aniwatch-mygo/internal/mpv"
@@ -117,6 +118,8 @@ func main() {
 			os.Exit(runSelfTest())
 		}
 	}
+
+	desktop.EnsureAppImageDesktopEntry()
 
 	var win *mygo.Window
 	var controller *app.App
