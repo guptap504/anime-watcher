@@ -368,8 +368,16 @@ func (a *App) applyCastStatus(cs cast.Status) {
 		ep := eps[epIdx]
 		if int64(cs.CurrentTime) != int64(prev.CurrentTime) || int64(cs.Duration) != int64(prev.Duration) {
 			entries := append([]history.Entry(nil), a.historyEntries.Peek()...)
+			wasDone := false
+			if prevE, ok := history.Find(entries, curAnime.ID); ok {
+				wasDone = prevE.IsSeriesCompleted()
+			}
 			if history.UpdateProgress(entries, curAnime.ID, ep, cs.CurrentTime, cs.Duration) {
 				a.historyEntries.Set(entries)
+				if curE, ok := history.Find(entries, curAnime.ID); ok && curE.IsSeriesCompleted() && !wasDone {
+					a.lastSavedPos = cs.CurrentTime
+					a.saveHistoryAsync()
+				}
 			}
 		}
 		diff := math.Abs(cs.CurrentTime - a.lastSavedPos)

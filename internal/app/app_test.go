@@ -704,3 +704,63 @@ func TestHeadlessLocalAutoNextCountdownAndCancel(t *testing.T) {
 		t.Fatalf("expected auto-advance to Episode 2 (idx 1), got ep=%d sec=%d", a.selectedEp.Peek(), a.autoNextSec.Peek())
 	}
 }
+
+func TestHeadlessContinueWatchingCompletedHiddenAndFrontpageDismiss(t *testing.T) {
+	fm := &fakeMPV{}
+	now := time.Now().Unix()
+	a := newTestApp(fm, WindowHooks{
+		LoadHistory: func() []history.Entry {
+			return []history.Entry{
+				{
+					ID:          "finished1",
+					Title:       "Completed Anime",
+					Episode:     "12",
+					EpCount:     12,
+					PositionSec: 1410, // 30s remaining (< 1 min) on final episode -> DONE!
+					DurationSec: 1440,
+					UpdatedAt:   now,
+				},
+				{
+					ID:          "inprog1",
+					Title:       "Ongoing Anime",
+					Episode:     "4",
+					EpCount:     12,
+					PositionSec: 500,
+					DurationSec: 1440,
+					UpdatedAt:   now,
+				},
+			}
+		},
+	})
+
+	tester := ui.NewTester(a.View, DefaultWinW, DefaultWinH)
+	defer tester.Close()
+
+	// Completed Anime (< 1 min left on Ep 12/12) MUST NOT appear in Continue Watching on Home.
+	if tester.HasText("Completed Anime") {
+		t.Fatalf("completed series should be excluded from Continue Watching on Home")
+	}
+	if !tester.HasText("Ongoing Anime") {
+		t.Fatalf("expected Ongoing Anime in Continue Watching")
+	}
+
+	// Clicking the × button on the frontpage removes Ongoing Anime from Continue Watching
+	// WITHOUT launching Watch Mode, while keeping it in History.
+	if err := tester.Click("Remove Ongoing Anime from Continue Watching"); err != nil {
+		t.Fatalf("click remove from Continue Watching: %v", err)
+	}
+	if a.page.Peek() != PageHome {
+		t.Fatalf("clicking × on Continue Watching card must stay on PageHome, got %v", a.page.Peek())
+	}
+	if len(history.ContinueWatching(a.historyEntries.Peek())) != 0 || tester.HasText("Pick up right where you left off") {
+		t.Fatalf("expected Continue Watching row hidden after dismissing last in-progress show, texts: %v", tester.Texts())
+	}
+
+	// Navigate to History tab -> both shows are still listed, and Completed Anime has ✓ Completed badge.
+	if err := tester.Click("History"); err != nil {
+		t.Fatalf("click History: %v", err)
+	}
+	if !tester.HasText("Completed Anime") || !tester.HasText("✓ Completed") || !tester.HasText("Ongoing Anime") {
+		t.Fatalf("expected both shows and ✓ Completed badge in History, texts: %v", tester.Texts())
+	}
+}

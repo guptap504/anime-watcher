@@ -32,8 +32,8 @@ func (a *App) viewHomePage() {
 					})
 			})
 
-			// 1. Continue Watching carousel (shown when history exists)
-			ui.Show(func() bool { return len(a.historyEntries.Get()) > 0 }, func() {
+			// 1. Continue Watching carousel (shown when any in-progress, non-dismissed history exists)
+			ui.Show(func() bool { return len(history.ContinueWatching(a.historyEntries.Get())) > 0 }, func() {
 				a.viewContinueWatchingRow()
 			})
 
@@ -300,7 +300,9 @@ func (a *App) viewContinueWatchingRow() {
 				s.Padding(4, 28, 8, 28), s.Gap(14),
 			).
 			Children(func() {
-				ui.For(a.historyEntries, func(h history.Entry) string { return h.ID }, func(h history.Entry) {
+				ui.For(func() []history.Entry {
+					return history.ContinueWatching(a.historyEntries.Get())
+				}, func(h history.Entry) string { return h.ID }, func(h history.Entry) {
 					a.viewContinueCard(h)
 				})
 			})
@@ -324,7 +326,14 @@ func (a *App) viewContinueCard(h history.Entry) {
 			s.Cursor(s.CursorPointer),
 			s.Hover(s.Background(colCardHover), s.BorderColor(s.RGBA(255, 255, 255, 0.25)), s.Shadow(cardShadow)),
 		).
-		OnClick(func() { a.ResumeHistory(entryFn()) }).
+		OnClick(func() {
+			cur := entryFn()
+			if nextEp := cur.NextEpisodeAfterCompleted(); nextEp != "" {
+				a.PlayItemDirect(cur.ToAnimeItem(), nextEp, 0)
+				return
+			}
+			a.ResumeHistory(cur)
+		}).
 		Children(func() {
 			// Landscape artwork area with play overlay + progress bar
 			ui.Box().
@@ -365,20 +374,35 @@ func (a *App) viewContinueCard(h history.Entry) {
 						Children(func() {
 							ui.Text(func() string {
 								cur := entryFn()
+								if nextEp := cur.NextEpisodeAfterCompleted(); nextEp != "" {
+									return "NEXT EP " + nextEp
+								}
 								return "EP " + cur.Episode
 							}).Style(s.FontSize(10.5), s.FontWeight(s.Bold), s.TextColor(colWhite))
 						})
 
-					// Quick Details button (top-right)
-					ui.Button("ⓘ").
-						Label("Details for "+h.Title).
-						Style(
-							s.Position(s.Absolute), s.Top(6), s.Right(6),
-							s.Background(colHudBg), s.TextColor(colWhite), s.BorderWidth(0),
-							s.Radius(999), s.Padding(2, 7), s.FontSize(11.5), s.Cursor(s.CursorPointer),
-							s.Hover(s.Background(colAccent)),
-						).
-						OnClick(func() { a.OpenDetail(entryFn().ToAnimeItem()) })
+					// Quick Details & Remove buttons (top-right)
+					ui.Row().
+						Style(s.Position(s.Absolute), s.Top(6), s.Right(6), s.Gap(4), s.Align(s.Center)).
+						Children(func() {
+							ui.Button("ⓘ").
+								Label("Details for "+h.Title).
+								Style(
+									s.Background(colHudBg), s.TextColor(colWhite), s.BorderWidth(0),
+									s.Radius(999), s.Padding(2, 7), s.FontSize(11.5), s.Cursor(s.CursorPointer),
+									s.Hover(s.Background(colCardHover)),
+								).
+								OnClick(func() { a.OpenDetail(entryFn().ToAnimeItem()) })
+
+							ui.Button("×").
+								Label("Remove "+h.Title+" from Continue Watching").
+								Style(
+									s.Background(colHudBg), s.TextColor(colWhite), s.BorderWidth(0),
+									s.Radius(999), s.Padding(2, 7), s.FontSize(12), s.FontWeight(s.Bold), s.Cursor(s.CursorPointer),
+									s.Hover(s.Background(colAccent)),
+								).
+								OnClick(func() { a.DismissContinueWatching(id, h.Title) })
+						})
 
 					// Bottom progress bar
 					ui.Box().
@@ -390,7 +414,11 @@ func (a *App) viewContinueCard(h history.Entry) {
 							ui.Box().Style(
 								s.Height(s.Fill), s.Background(colAccent),
 								s.Width(func() s.Length {
-									return s.Percent(entryFn().ProgressRatio() * 100)
+									cur := entryFn()
+									if cur.NextEpisodeAfterCompleted() != "" {
+										return s.Percent(0)
+									}
+									return s.Percent(cur.ProgressRatio() * 100)
 								}),
 							)
 						})
@@ -404,6 +432,9 @@ func (a *App) viewContinueCard(h history.Entry) {
 					modeLbl := "Sub"
 					if cur.Mode == "dub" {
 						modeLbl = "Dub"
+					}
+					if nextEp := cur.NextEpisodeAfterCompleted(); nextEp != "" {
+						return fmt.Sprintf("Up Next: Ep %s · %s", nextEp, modeLbl)
 					}
 					if cur.PositionSec >= 3 && cur.DurationSec > 0 {
 						rem := max(0.0, cur.DurationSec-cur.PositionSec)

@@ -117,3 +117,42 @@ func TestRecencyBucket(t *testing.T) {
 		t.Fatalf("expected Earlier, got %q", got)
 	}
 }
+
+func TestSeriesCompletionUnderOneMinuteAndDismiss(t *testing.T) {
+	// Final episode (12/12) with 45s remaining -> marked completed and excluded from Continue Watching.
+	entries := []Entry{
+		{ID: "done", Title: "Finished Show", Episode: "12", EpCount: 12, PositionSec: 1395, DurationSec: 1440},
+		{ID: "mid", Title: "Mid Show", Episode: "5", EpCount: 12, PositionSec: 1400, DurationSec: 1440},
+		{ID: "active", Title: "Active Show", Episode: "3", EpCount: 12, PositionSec: 500, DurationSec: 1440},
+	}
+
+	if !entries[0].IsSeriesCompleted() || entries[0].IsInProgress() {
+		t.Fatalf("expected final ep with <60s left to be series-completed & not in progress")
+	}
+	if entries[1].IsSeriesCompleted() || !entries[1].IsInProgress() || entries[1].NextEpisodeAfterCompleted() != "6" {
+		t.Fatalf("expected mid-series ep with <60s left to advance to Ep 6, got done=%v next=%q",
+			entries[1].IsSeriesCompleted(), entries[1].NextEpisodeAfterCompleted())
+	}
+
+	cw := ContinueWatching(entries)
+	if len(cw) != 2 || cw[0].ID != "mid" || cw[1].ID != "active" {
+		t.Fatalf("unexpected ContinueWatching list: %+v", cw)
+	}
+
+	// Dismissing from frontpage keeps it in history, hides from Continue Watching.
+	entries = DismissFromContinueWatching(entries, "active")
+	cw = ContinueWatching(entries)
+	if len(cw) != 1 || cw[0].ID != "mid" {
+		t.Fatalf("expected active dismissed from Continue Watching, got %+v", cw)
+	}
+	if _, ok := Find(entries, "active"); !ok {
+		t.Fatalf("expected dismissed entry to remain in full history")
+	}
+
+	// Live progress crossing <60s on final episode automatically marks Completed=true.
+	live := []Entry{{ID: "s1", Title: "Short Anime", Episode: "12", EpCount: 12, PositionSec: 1200, DurationSec: 1440}}
+	UpdateProgress(live, "s1", "12", 1390, 1440)
+	if !live[0].Completed || live[0].IsInProgress() {
+		t.Fatalf("expected UpdateProgress <60s on final ep to mark Completed=true, got %+v", live[0])
+	}
+}

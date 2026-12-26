@@ -1115,6 +1115,15 @@ func (a *App) NewEpisodeSubs() []subs.Subscription {
 
 // --- History Management ---
 
+func (a *App) DismissContinueWatching(showID, title string) {
+	next := history.DismissFromContinueWatching(a.historyEntries.Peek(), showID)
+	a.historyEntries.Set(next)
+	a.saveHistoryAsync()
+	if title != "" {
+		a.toast("Removed " + truncateText(title, 34) + " from Continue Watching")
+	}
+}
+
 func (a *App) RemoveHistoryItem(showID string) {
 	next := history.Remove(a.historyEntries.Peek(), showID)
 	a.historyEntries.Set(next)
@@ -1316,8 +1325,16 @@ func (a *App) applyMpvStatus(st mpv.Status) {
 		ep := eps[epIdx]
 		if int64(st.TimePos) != int64(prev.TimePos) || int64(st.Duration) != int64(prev.Duration) {
 			entries := append([]history.Entry(nil), a.historyEntries.Peek()...)
+			wasDone := false
+			if prevE, ok := history.Find(entries, curAnime.ID); ok {
+				wasDone = prevE.IsSeriesCompleted()
+			}
 			if history.UpdateProgress(entries, curAnime.ID, ep, st.TimePos, st.Duration) {
 				a.historyEntries.Set(entries)
+				if curE, ok := history.Find(entries, curAnime.ID); ok && curE.IsSeriesCompleted() && !wasDone {
+					a.lastSavedPos = st.TimePos
+					a.saveHistoryAsync()
+				}
 			}
 		}
 		diff := math.Abs(st.TimePos - a.lastSavedPos)

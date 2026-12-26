@@ -14,6 +14,10 @@ import (
 // MaxEntries is the cap on persisted watch history entries.
 const MaxEntries = 100
 
+// CompletionThresholdSec is the remaining-time threshold (< 1 minute) below which
+// an episode (and a series on its final episode) is considered finished.
+const CompletionThresholdSec = 60.0
+
 // Entry represents a single watched anime show/season, backwards-compatible with history.json.
 type Entry struct {
 	ID              string   `json:"id"`
@@ -31,6 +35,8 @@ type Entry struct {
 	Mode            string   `json:"mode"`
 	UpdatedAt       int64    `json:"updated_at,omitempty"`
 	WatchedEpisodes []string `json:"watched_episodes,omitempty"`
+	Completed       bool     `json:"completed,omitempty"`
+	Dismissed       bool     `json:"dismissed,omitempty"`
 }
 
 // File is the top-level JSON structure persisted to ~/.local/state/aniwatch/history.json.
@@ -53,17 +59,73 @@ func (e Entry) ToAnimeItem() miruro.AnimeItem {
 	}
 }
 
-// IsInProgress returns true if the user is partway through the current episode (for Continue Watching).
-func (e Entry) IsInProgress() bool {
-	if e.Episode == "" {
+// IsEpisodeCompleted returns true when the current episode has less than 1 minute remaining.
+func (e Entry) IsEpisodeCompleted() bool {
+	if e.DurationSec <= CompletionThresholdSec {
 		return false
 	}
-	if e.DurationSec > 60 && e.PositionSec >= e.DurationSec-30 {
-		// Finished current episode; still in progress if more episodes exist.
-		curNum := parseEpWhole(e.Episode)
-		return e.EpCount == 0 || curNum < e.EpCount
+	return (e.DurationSec - e.PositionSec) < CompletionThresholdSec
+}
+
+// IsSeriesCompleted returns true when the show is explicitly marked done or the final
+// episode has less than 1 minute remaining.
+func (e Entry) IsSeriesCompleted() bool {
+	if e.Completed {
+		return true
+	}
+	if !e.IsEpisodeCompleted() {
+		return false
+	}
+	curNum := parseEpWhole(e.Episode)
+	return e.EpCount > 0 && curNum >= e.EpCount
+}
+
+// NextEpisodeAfterCompleted returns the next episode number when the current episode is
+// finished (< 1 min left) and more episodes remain in the series; otherwise "".
+func (e Entry) NextEpisodeAfterCompleted() string {
+	if !e.IsEpisodeCompleted() || e.IsSeriesCompleted() {
+		return ""
+	}
+	curNum := parseEpWhole(e.Episode)
+	if curNum == 0 {
+		return ""
+	}
+	if e.EpCount > 0 && curNum >= e.EpCount {
+		return ""
+	}
+	return strconv.FormatUint(curNum+1, 10)
+}
+
+// IsInProgress returns true if the show should appear in the Home "Continue Watching" row.
+func (e Entry) IsInProgress() bool {
+	if e.Episode == "" || e.Dismissed || e.IsSeriesCompleted() {
+		return false
 	}
 	return true
+}
+
+// ContinueWatching filters entries down to shows currently in progress and not dismissed.
+func ContinueWatching(entries []Entry) []Entry {
+	var out []Entry
+	for _, e := range entries {
+		if e.IsInProgress() {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// DismissFromContinueWatching hides a show from the Home Continue Watching row while keeping it in History.
+func DismissFromContinueWatching(entries []Entry, showID string) []Entry {
+	next := make([]Entry, len(entries))
+	copy(next, entries)
+	for i := range next {
+		if next[i].ID == showID {
+			next[i].Dismissed = true
+			break
+		}
+	}
+	return next
 }
 
 // ProgressRatio returns 0..1 playback completion for the current episode.
@@ -109,6 +171,10 @@ func Upsert(entries []Entry, entry Entry) []Entry {
 	if entry.Episode != "" {
 		entry.WatchedEpisodes = appendUniqueEp(entry.WatchedEpisodes, entry.Episode)
 	}
+	// Starting or resuming an episode brings the show back to Continue Watching
+	// unless it is already completed on the final episode (< 1 min remaining).
+	entry.Dismissed = false
+	entry.Completed = entry.IsSeriesCompleted()
 
 	next := make([]Entry, 0, len(entries)+1)
 	next = append(next, entry)
@@ -132,6 +198,7 @@ func Remove(entries []Entry, showID string) []Entry {
 }
 
 // UpdateProgress updates playback position and duration for showID on episode without reordering.
+// Automatically marks the series as Completed when the final episode has < 1 minute remaining.
 func UpdateProgress(entries []Entry, showID, episode string, pos, dur float64) bool {
 	for i := range entries {
 		if entries[i].ID == showID && entries[i].Episode == episode {
@@ -141,6 +208,11 @@ func UpdateProgress(entries []Entry, showID, episode string, pos, dur float64) b
 			}
 			entries[i].UpdatedAt = time.Now().Unix()
 			entries[i].WatchedEpisodes = appendUniqueEp(entries[i].WatchedEpisodes, episode)
+			if entries[i].IsSeriesCompleted() {
+				entries[i].Completed = true
+			} else if entries[i].Completed && entries[i].DurationSec > CompletionThresholdSec && (entries[i].DurationSec-entries[i].PositionSec) >= CompletionThresholdSec {
+				entries[i].Completed = false
+			}
 			return true
 		}
 	}
@@ -221,12 +293,12 @@ func RecencyBucket(updatedAt int64, now time.Time) string {
 	}
 }
 
-// ResumeStartSec computes the resume start timestamp in seconds (resets to 0 if near start or finished).
+// ResumeStartSec computes the resume start timestamp in seconds (resets to 0 if near start or < 1 min from end).
 func ResumeStartSec(pos, dur float64) float64 {
 	if pos < 3.0 {
 		return 0.0
 	}
-	if dur > 60.0 && pos >= dur-10.0 {
+	if dur > CompletionThresholdSec && (dur-pos) < CompletionThresholdSec {
 		return 0.0
 	}
 	return pos
