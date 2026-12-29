@@ -118,11 +118,12 @@ type Options struct {
 
 // App holds all reactive UI state, playback orchestration, and async workers.
 type App struct {
-	mpv      mpv.Backend
-	cast     cast.Controller
-	fetch    FetchFunc
-	al       *anilist.Client
-	md       *mangadex.Client
+	mpv          mpv.Backend
+	cast         cast.Controller
+	fetch        FetchFunc
+	imgFetch     imgcache.FetchFunc
+	al           *anilist.Client
+	md           *mangadex.Client
 	imgCache *imgcache.Cache
 	hooks    WindowHooks
 	noLoops  bool
@@ -283,8 +284,18 @@ func New(opts Options) *App {
 		castCtrl = cast.NewClient()
 	}
 	fetchFn := opts.Fetch
+	var imgFetchFn imgcache.FetchFunc
 	if fetchFn == nil {
 		fetchFn = miruro.Fetch
+		imgFetchFn = func(ctx context.Context, targetURL, referer, origin string) ([]byte, int, error) {
+			body, code, err := imgcache.FetchHTTP(ctx, targetURL, referer, origin)
+			if err == nil && code >= 200 && code < 300 && len(body) > 0 {
+				return body, code, nil
+			}
+			return miruro.Fetch(ctx, targetURL, referer, origin)
+		}
+	} else {
+		imgFetchFn = imgcache.FetchFunc(fetchFn)
 	}
 	alClient := opts.AniList
 	if alClient == nil {
@@ -334,6 +345,7 @@ func New(opts Options) *App {
 		mpv:                 backend,
 		cast:                castCtrl,
 		fetch:               fetchFn,
+		imgFetch:            imgFetchFn,
 		al:                  alClient,
 		md:                  mdClient,
 		imgCache:            cache,
@@ -1251,7 +1263,7 @@ func (a *App) requestImage(url string, maxDim int) {
 		return
 	}
 	go func() {
-		bmp, ok, err := a.imgCache.LoadOrFetch(a.baseCtx, url, maxDim, imgcache.FetchFunc(a.fetch))
+		bmp, ok, err := a.imgCache.LoadOrFetch(a.baseCtx, url, maxDim, a.imgFetch)
 		if err != nil || !ok || bmp == nil {
 			return
 		}

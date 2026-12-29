@@ -5,12 +5,61 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/egoist/mygo/ui"
+	_ "golang.org/x/image/webp"
 )
+
+var defaultImageHTTP = &http.Client{
+	Timeout: 20 * time.Second,
+	Transport: &http.Transport{
+		MaxIdleConns:        32,
+		MaxIdleConnsPerHost: 16,
+		IdleConnTimeout:     60 * time.Second,
+	},
+}
+
+// FetchHTTP downloads image bytes using Go's pooled net/http client (avoiding browser
+// navigation headers like Sec-Fetch-Dest: document that cause hosts such as MangaDex
+// to return an HTML viewer page instead of raw image bytes).
+func FetchHTTP(ctx context.Context, targetURL, referer, origin string) ([]byte, int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return nil, -1, err
+	}
+	req.Header.Set("User-Agent", "AnimeWatcher/1.0 (https://github.com/guptap504/anime-watcher)")
+	req.Header.Set("Accept", "image/webp,image/png,image/jpeg,image/*,*/*;q=0.8")
+	if referer != "" {
+		req.Header.Set("Referer", referer)
+	}
+	if origin != "" {
+		req.Header.Set("Origin", origin)
+	}
+	resp, err := defaultImageHTTP.Do(req)
+	if err != nil {
+		return nil, -1, err
+	}
+	defer resp.Body.Close()
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if strings.Contains(ct, "text/html") {
+		return nil, http.StatusUnsupportedMediaType, fmt.Errorf("expected image, got %s", ct)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
+	if err != nil {
+		return nil, resp.StatusCode, err
+	}
+	return raw, resp.StatusCode, nil
+}
 
 // FetchFunc matches miruro.Fetch for downloading image bytes.
 type FetchFunc func(ctx context.Context, targetURL, referer, origin string) ([]byte, int, error)
