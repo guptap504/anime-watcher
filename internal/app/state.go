@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"image"
 	"math"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -2045,6 +2046,13 @@ func (a *App) RefreshAllFeeds() {
 	a.LoadHomeFeed()
 	a.RefreshSubscriptions(true)
 	a.toast("Refreshing Anime library & schedules...")
+}
+
+func cmdKey(key string) string {
+	if runtime.GOOS == "darwin" {
+		return "⌘" + key
+	}
+	return "Ctrl+" + key
 }
 
 func formatBytes(b int64) string {

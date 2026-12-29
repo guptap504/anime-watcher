@@ -281,7 +281,7 @@ func (a *App) viewTopNavbar() {
 				).
 				Children(func() {
 					ti := ui.TextInput(a.searchQuery).
-						Placeholder("Search... (⌘K)").
+						Placeholder("Search... (" + cmdKey("K") + ")").
 						OnSubmit(func() { a.SubmitSearch() })
 					ti.Style(
 						s.Grow(1), s.MinWidth(80),
@@ -424,7 +424,7 @@ func (a *App) viewHamburgerMenu() {
 			}
 
 			// Quit
-			menuItem("Quit Anime Watcher", func() string { return "⌘Q" }, false, func() {
+			menuItem("Quit Anime Watcher", func() string { return cmdKey("Q") }, false, func() {
 				a.menuOpen.Set(false)
 				a.Quit()
 			})

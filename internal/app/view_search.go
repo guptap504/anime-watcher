@@ -61,7 +61,7 @@ func (a *App) viewSearchPage() {
 								).
 								Children(func() {
 									ui.Text("No results to show").Style(stHeading)
-									ui.Text("Try another title or press ⌘K to search again.").Style(stMuted)
+									ui.Text("Try another title or press " + cmdKey("K") + " to search again.").Style(stMuted)
 								})
 						},
 						func() {
