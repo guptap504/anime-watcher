@@ -314,14 +314,127 @@ func (a *App) viewTopNavbar() {
 				a.viewModeToggle()
 			})
 
-			// Cross-platform Check for Updates button (useful on Windows/Linux alongside macOS menu)
-			if a.hooks.CheckUpdates != nil {
-				ui.Button("↻").
-					Label("Check for Updates").
-					Style(stBtnGhost, s.Padding(5, 8), s.FontSize(14), s.TextColor(colTextMuted)).
-					OnClick(func() { a.CheckForUpdates() })
-			}
+			// Top-right hamburger menu
+			a.viewHamburgerMenu()
 		})
+}
+
+func (a *App) viewHamburgerMenu() {
+	anchor := ui.Box().
+		Label("Open menu").
+		Style(
+			s.Width(34), s.Height(34), s.Radius(8), s.NoShrink(true),
+			s.Align(s.Center), s.Justify(s.Center),
+			s.Background(colCardBg), s.BorderWidth(1), s.BorderColor(colBorder),
+			s.Cursor(s.CursorPointer),
+			s.Hover(s.Background(colCardHover), s.BorderColor(s.RGBA(255, 255, 255, 0.25))),
+			s.When(a.menuOpen, s.Background(colCardHover), s.BorderColor(colAccent)),
+		).
+		OnClick(func() { a.ToggleAppMenu() }).
+		Children(func() {
+			ui.Text("☰").Style(
+				s.FontSize(15), s.FontWeight(s.Medium), s.TextColor(colTextPri),
+				s.LineHeight(1), s.TextAlign(s.Center),
+				s.TextBoxTrim(s.TrimBoth), s.TextBoxEdge(s.EdgeCap, s.EdgeAlphabetic),
+			)
+		})
+
+	menuItem := func(label string, rightHint func() string, danger bool, onClick func()) {
+		txtCol := colTextPri
+		hovBg := colCardHover
+		if danger {
+			txtCol = colDanger
+			hovBg = colDangerPill
+		}
+		ui.Row().
+			Label(label).
+			Style(
+				s.Width(s.Fill), s.Padding(8, 12), s.Radius(7),
+				s.Align(s.Center), s.Gap(10), s.Cursor(s.CursorPointer),
+				s.Background(s.Transparent),
+				s.Hover(s.Background(hovBg)),
+			).
+			OnClick(onClick).
+			Children(func() {
+				ui.Text(label).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(txtCol), s.Grow(1))
+				if rightHint != nil {
+					ui.Text(rightHint).Style(stMuted, s.NoShrink(true))
+				}
+			})
+	}
+
+	divider := func() {
+		ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(colBorder), s.Margin(4, 0))
+	}
+
+	ui.Popover(anchor, a.menuOpen, func(panel ui.Element) {
+		panel.Style(
+			s.Width(256), s.Background(colModalBg), s.Radius(12),
+			s.BorderWidth(1), s.BorderColor(colBorder), s.Padding(6),
+			s.Shadow(cardShadow),
+		)
+
+		ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
+			// Refresh feeds & schedules
+			menuItem("Refresh Library", nil, false, func() {
+				a.RefreshAllFeeds()
+			})
+
+			// Chromecast device picker
+			menuItem("Cast to TV…", func() string {
+				if cs := a.castStatus.Get(); cs.Connected {
+					return truncateText(cs.Device.DisplayName(), 12)
+				}
+				return ""
+			}, false, func() {
+				a.menuOpen.Set(false)
+				a.OpenCastPicker()
+			})
+
+			divider()
+
+			// Clear Image Cache with live size readout
+			menuItem("Clear Image Cache", func() string {
+				return a.cacheUsageText.Get()
+			}, false, func() {
+				a.ClearImageCache()
+			})
+
+			// Clear History (context-aware for Anime vs Manga)
+			if a.contentKind.Peek() == KindManga {
+				menuItem("Clear Reading History", nil, true, func() {
+					a.menuOpen.Set(false)
+					a.ClearAllMangaHistory()
+				})
+			} else {
+				menuItem("Clear Watch History", nil, true, func() {
+					a.menuOpen.Set(false)
+					a.RequestClearHistory()
+				})
+			}
+
+			divider()
+
+			// Auto-updater check
+			if a.hooks.CheckUpdates != nil {
+				menuItem("Check for Updates…", nil, false, func() {
+					a.menuOpen.Set(false)
+					a.CheckForUpdates()
+				})
+			}
+
+			// Quit
+			menuItem("Quit Anime Watcher", func() string { return "⌘Q" }, false, func() {
+				a.menuOpen.Set(false)
+				a.Quit()
+			})
+		})
+	}, ui.Placement{
+		Side:           ui.SideBottom,
+		Align:          s.End,
+		Offset:         8,
+		SwallowOutside: true,
+	})
 }
 
 func (a *App) viewNavTab(label string, target Page, badgeFn func() int) {

@@ -313,6 +313,56 @@ func (c *Cache) PruneDisk(maxBytes int64, maxAge time.Duration) (removed int, fr
 	return removed, freedBytes
 }
 
+// DiskUsage returns the number of cached image files and total bytes on disk.
+func (c *Cache) DiskUsage() (files int, totalBytes int64) {
+	entries, err := os.ReadDir(c.dir)
+	if err != nil {
+		return 0, 0
+	}
+	for _, de := range entries {
+		if de.IsDir() || !strings.HasSuffix(de.Name(), ".img") {
+			continue
+		}
+		if info, err := de.Info(); err == nil {
+			files++
+			totalBytes += info.Size()
+		}
+	}
+	return files, totalBytes
+}
+
+// Clear empties both the in-memory LRU cache and all cached image files on disk.
+func (c *Cache) Clear() (removed int, freedBytes int64) {
+	c.mu.Lock()
+	c.mem = make(map[string]*ui.Bitmap, c.maxMem)
+	c.order = nil
+	c.mu.Unlock()
+
+	entries, err := os.ReadDir(c.dir)
+	if err != nil {
+		return 0, 0
+	}
+	for _, de := range entries {
+		if de.IsDir() {
+			continue
+		}
+		name := de.Name()
+		if !strings.HasSuffix(name, ".img") && !strings.HasSuffix(name, ".tmp") {
+			continue
+		}
+		full := filepath.Join(c.dir, name)
+		var sz int64
+		if info, err := de.Info(); err == nil {
+			sz = info.Size()
+		}
+		if os.Remove(full) == nil {
+			removed++
+			freedBytes += sz
+		}
+	}
+	return removed, freedBytes
+}
+
 func (c *Cache) putMem(k string, bmp *ui.Bitmap) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

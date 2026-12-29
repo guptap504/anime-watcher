@@ -105,4 +105,16 @@ func TestPruneDiskTTLAndSizeCap(t *testing.T) {
 	if _, err := os.Stat(newestKept); err != nil {
 		t.Fatalf("expected newest file kept: %v", err)
 	}
+
+	files, total := c.DiskUsage()
+	if files != 2 || total != 200 {
+		t.Fatalf("expected DiskUsage (2, 200), got (%d, %d)", files, total)
+	}
+	clrCount, clrBytes := c.Clear()
+	if clrCount != 2 || clrBytes != 200 {
+		t.Fatalf("expected Clear (2, 200), got (%d, %d)", clrCount, clrBytes)
+	}
+	if f2, b2 := c.DiskUsage(); f2 != 0 || b2 != 0 {
+		t.Fatalf("expected empty disk cache after Clear, got (%d, %d)", f2, b2)
+	}
 }

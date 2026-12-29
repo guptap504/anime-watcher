@@ -10,6 +10,7 @@ import (
 
 	"aniwatch-mygo/internal/cast"
 	"aniwatch-mygo/internal/history"
+	"aniwatch-mygo/internal/imgcache"
 	"aniwatch-mygo/internal/mangadex"
 	"aniwatch-mygo/internal/mangastore"
 	"aniwatch-mygo/internal/miruro"
@@ -874,6 +875,67 @@ func TestHeadlessMangaSwitcherSubscribeDetailAndReaderResume(t *testing.T) {
 		t.Fatalf("expected manga history updated to Ch 2 Page 1, got %+v (ok=%v)", h, ok)
 	}
 
+	if u := tester.Untracked(); len(u) != 0 {
+		t.Fatalf("unexpected untracked signal reads: %v", u)
+	}
+	if ow := tester.OwnedWrites(); len(ow) != 0 {
+		t.Fatalf("unexpected owned writes: %v", ow)
+	}
+}
+
+func TestHeadlessHamburgerMenuClearCacheAndCheckUpdates(t *testing.T) {
+	fm := &fakeMPV{}
+	cacheDir := t.TempDir()
+	cache := imgcache.New(cacheDir, 10, 2)
+	var updateChecked bool
+
+	a := New(Options{
+		MPV:          fm,
+		ImageCache:   cache,
+		Fetch:        noopFetch,
+		DisableLoops: true,
+		Hooks: WindowHooks{
+			CheckUpdates:     func() { updateChecked = true },
+			LoadHistory:      func() []history.Entry { return nil },
+			SaveHistory:      func([]history.Entry) error { return nil },
+			LoadSubs:         func() []subs.Subscription { return nil },
+			SaveSubs:         func([]subs.Subscription) error { return nil },
+			LoadMangaHistory: func() []mangastore.HistoryEntry { return nil },
+			SaveMangaHistory: func([]mangastore.HistoryEntry) error { return nil },
+			LoadMangaSubs:    func() []mangastore.Subscription { return nil },
+			SaveMangaSubs:    func([]mangastore.Subscription) error { return nil },
+		},
+	})
+
+	tester := ui.NewTester(a.View, DefaultWinW, DefaultWinH)
+	defer tester.Close()
+
+	// Open top-right hamburger menu.
+	if err := tester.Click("Open menu"); err != nil {
+		t.Fatalf("click hamburger menu: %v", err)
+	}
+	if !a.menuOpen.Peek() || !tester.HasText("Clear Image Cache") || !tester.HasText("Check for Updates…") || !tester.HasText("Cast to TV…") {
+		t.Fatalf("expected hamburger menu items visible, open=%v texts=%v", a.menuOpen.Peek(), tester.Texts())
+	}
+
+	// Click Clear Image Cache -> closes menu cleanly.
+	if err := tester.Click("Clear Image Cache"); err != nil {
+		t.Fatalf("click Clear Image Cache: %v", err)
+	}
+	if a.menuOpen.Peek() {
+		t.Fatalf("expected menu closed after Clear Image Cache")
+	}
+
+	// Re-open menu and trigger Check for Updates…
+	if err := tester.Click("Open menu"); err != nil {
+		t.Fatalf("re-open menu: %v", err)
+	}
+	if err := tester.Click("Check for Updates…"); err != nil {
+		t.Fatalf("click Check for Updates: %v", err)
+	}
+	if !updateChecked || a.menuOpen.Peek() {
+		t.Fatalf("expected CheckUpdates called and menu closed: checked=%v open=%v", updateChecked, a.menuOpen.Peek())
+	}
 	if u := tester.Untracked(); len(u) != 0 {
 		t.Fatalf("unexpected untracked signal reads: %v", u)
 	}

@@ -137,6 +137,8 @@ type App struct {
 	searchQuery         *ui.Signal[string]
 	historyQuery        *ui.Signal[string]
 	confirmClearHistory *ui.Signal[bool]
+	menuOpen            *ui.Signal[bool]
+	cacheUsageText      *ui.Signal[string]
 	mode                *ui.Signal[PlayMode]
 	clockTick           *ui.Signal[int64]
 
@@ -359,6 +361,8 @@ func New(opts Options) *App {
 		searchQuery:         ui.NewSignal(""),
 		historyQuery:        ui.NewSignal(""),
 		confirmClearHistory: ui.NewSignal(false),
+		menuOpen:            ui.NewSignal(false),
+		cacheUsageText:      ui.NewSignal(""),
 		mode:                ui.NewSignal(ModeSub),
 		clockTick:           ui.NewSignal(time.Now().Unix()),
 		heroItems:           ui.NewSignalFunc[[]miruro.HeroItem](nil, nil),
@@ -1975,6 +1979,84 @@ func (a *App) Quit() {
 func (a *App) CheckForUpdates() {
 	if a.hooks.CheckUpdates != nil {
 		a.hooks.CheckUpdates()
+	}
+}
+
+// ToggleAppMenu opens or closes the top-right hamburger menu, refreshing live cache size on open.
+func (a *App) ToggleAppMenu() {
+	next := !a.menuOpen.Peek()
+	if next {
+		a.refreshCacheUsageLabel()
+	}
+	a.menuOpen.Set(next)
+}
+
+func (a *App) refreshCacheUsageLabel() {
+	if a.imgCache == nil {
+		a.cacheUsageText.Set("")
+		return
+	}
+	files, bytes := a.imgCache.DiskUsage()
+	if files == 0 && bytes == 0 {
+		a.cacheUsageText.Set("Empty")
+		return
+	}
+	a.cacheUsageText.Set(formatBytes(bytes))
+}
+
+// ClearImageCache wipes both in-memory and on-disk image caches and notifies the user.
+func (a *App) ClearImageCache() {
+	a.menuOpen.Set(false)
+	var removed int
+	var freed int64
+	if a.imgCache != nil {
+		removed, freed = a.imgCache.Clear()
+	}
+	a.images.Set(map[string]*ui.Bitmap{})
+	a.cacheUsageText.Set("Empty")
+	if removed > 0 {
+		a.toast(fmt.Sprintf("Cleared %s (%d cached images)", formatBytes(freed), removed))
+	} else {
+		a.toast("Image cache cleared")
+	}
+	// Re-fetch currently visible library thumbnails cleanly in background.
+	if !a.noLoops {
+		if a.contentKind.Peek() == KindManga {
+			a.prefetchMangaHistoryAndSubImages()
+			a.prefetchMangaCovers(a.mangaPopular.Peek(), 12)
+			a.prefetchMangaCovers(a.mangaRecent.Peek(), 12)
+		} else {
+			a.prefetchHistoryAndSubImages()
+			a.prefetchItemImages(a.trendingItems.Peek(), 12)
+			a.prefetchItemImages(a.airingItems.Peek(), 12)
+		}
+	}
+}
+
+// RefreshAllFeeds refreshes the current Anime or Manga home catalog and subscriptions.
+func (a *App) RefreshAllFeeds() {
+	a.menuOpen.Set(false)
+	if a.contentKind.Peek() == KindManga {
+		a.LoadMangaHome()
+		a.RefreshMangaSubscriptions(true)
+		a.toast("Refreshing Manga library & chapters...")
+		return
+	}
+	a.LoadHomeFeed()
+	a.RefreshSubscriptions(true)
+	a.toast("Refreshing Anime library & schedules...")
+}
+
+func formatBytes(b int64) string {
+	switch {
+	case b >= 1024*1024*1024:
+		return fmt.Sprintf("%.1f GB", float64(b)/(1024*1024*1024))
+	case b >= 1024*1024:
+		return fmt.Sprintf("%.1f MB", float64(b)/(1024*1024))
+	case b >= 1024:
+		return fmt.Sprintf("%.0f KB", float64(b)/1024)
+	default:
+		return fmt.Sprintf("%d B", b)
 	}
 }
 
