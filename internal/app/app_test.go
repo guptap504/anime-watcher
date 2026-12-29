@@ -10,6 +10,8 @@ import (
 
 	"aniwatch-mygo/internal/cast"
 	"aniwatch-mygo/internal/history"
+	"aniwatch-mygo/internal/mangadex"
+	"aniwatch-mygo/internal/mangastore"
 	"aniwatch-mygo/internal/miruro"
 	"aniwatch-mygo/internal/mpv"
 	"aniwatch-mygo/internal/subs"
@@ -151,6 +153,18 @@ func newTestApp(fm *fakeMPV, hooks WindowHooks) *App {
 	}
 	if hooks.SaveSubs == nil {
 		hooks.SaveSubs = func([]subs.Subscription) error { return nil }
+	}
+	if hooks.LoadMangaHistory == nil {
+		hooks.LoadMangaHistory = func() []mangastore.HistoryEntry { return nil }
+	}
+	if hooks.SaveMangaHistory == nil {
+		hooks.SaveMangaHistory = func([]mangastore.HistoryEntry) error { return nil }
+	}
+	if hooks.LoadMangaSubs == nil {
+		hooks.LoadMangaSubs = func() []mangastore.Subscription { return nil }
+	}
+	if hooks.SaveMangaSubs == nil {
+		hooks.SaveMangaSubs = func([]mangastore.Subscription) error { return nil }
 	}
 	return New(Options{
 		MPV:          fm,
@@ -762,5 +776,108 @@ func TestHeadlessContinueWatchingCompletedHiddenAndFrontpageDismiss(t *testing.T
 	}
 	if !tester.HasText("Completed Anime") || !tester.HasText("✓ Completed") || !tester.HasText("Ongoing Anime") {
 		t.Fatalf("expected both shows and ✓ Completed badge in History, texts: %v", tester.Texts())
+	}
+}
+
+func TestHeadlessMangaSwitcherSubscribeDetailAndReaderResume(t *testing.T) {
+	fm := &fakeMPV{}
+	var savedHist [][]mangastore.HistoryEntry
+	var savedSubs [][]mangastore.Subscription
+
+	a := newTestApp(fm, WindowHooks{
+		LoadMangaHistory: func() []mangastore.HistoryEntry {
+			return []mangastore.HistoryEntry{{
+				ID:         "m1",
+				Title:      "Sousou no Frieren",
+				Status:     "ongoing",
+				ChapterID:  "ch10",
+				Chapter:    "10",
+				Page:       5,
+				TotalPages: 20,
+				UpdatedAt:  time.Now().Unix(),
+			}}
+		},
+		SaveMangaHistory: func(entries []mangastore.HistoryEntry) error {
+			savedHist = append(savedHist, entries)
+			return nil
+		},
+		LoadMangaSubs: func() []mangastore.Subscription {
+			return []mangastore.Subscription{{
+				ID:               "m1",
+				Title:            "Sousou no Frieren",
+				Status:           "ongoing",
+				LatestChapterNum: "12",
+			}}
+		},
+		SaveMangaSubs: func(list []mangastore.Subscription) error {
+			savedSubs = append(savedSubs, list)
+			return nil
+		},
+	})
+	a.mangaPopular.Set([]mangadex.Manga{
+		{ID: "m2", Title: "Kagurabachi", Status: "ongoing", Year: 2023},
+	})
+
+	tester := ui.NewTester(a.View, DefaultWinW, 1100)
+	defer tester.Close()
+
+	// Switch top-bar pill to Manga.
+	if err := tester.Click("Switch to Manga"); err != nil {
+		t.Fatalf("switch to Manga: %v", err)
+	}
+	if a.contentKind.Peek() != KindManga {
+		t.Fatalf("expected KindManga")
+	}
+	if !tester.HasText("Manga Library") || !tester.HasText("Continue Reading") || !tester.HasText("New Chapters From Your Subscriptions") || !tester.HasText("Kagurabachi") {
+		t.Fatalf("missing expected Manga Home sections, texts: %v", tester.Texts())
+	}
+
+	// Subscribe to Kagurabachi from the card's centered + bubble without opening Detail modal.
+	if err := tester.Click("Toggle subscribe manga Kagurabachi"); err != nil {
+		t.Fatalf("subscribe Kagurabachi: %v", err)
+	}
+	if a.mangaDetailOpen.Peek() || !mangastore.IsSubscribed(a.mangaSubs.Peek(), "m2") || len(savedSubs) == 0 {
+		t.Fatalf("expected Kagurabachi subscribed without opening detail modal")
+	}
+
+	// Click Kagurabachi -> opens Manga Detail modal; click Read Chapter 2 -> enters PageRead & tracks page turns!
+	if err := tester.Click("Kagurabachi"); err != nil {
+		t.Fatalf("click Kagurabachi: %v", err)
+	}
+	if !a.mangaDetailOpen.Peek() {
+		t.Fatalf("expected manga detail modal open")
+	}
+	a.mangaDetailLoading.Set(false)
+	a.mangaDetailChapters.Set([]mangadex.Chapter{
+		{ID: "kb1", Chapter: "1", Pages: 18},
+		{ID: "kb2", Chapter: "2", Pages: 20},
+	})
+	tester.Frame()
+
+	if err := tester.Click("Read Chapter 2"); err != nil {
+		t.Fatalf("click Read Chapter 2: %v", err)
+	}
+	if a.page.Peek() != PageRead || a.selectedChapter.Peek() != 1 {
+		t.Fatalf("expected PageRead on chapter index 1, got page=%v ch=%d", a.page.Peek(), a.selectedChapter.Peek())
+	}
+
+	// Simulate page URLs loaded & press Right arrow -> advances to page 1 (2nd page) and persists history.
+	a.mangaLoadingPages.Set(false)
+	a.mangaPageURLs.Set([]string{"https://p/1.png", "https://p/2.png", "https://p/3.png"})
+	tester.Frame()
+	tester.Key(0, ui.KeyRight)
+	if a.mangaPageIndex.Peek() != 1 {
+		t.Fatalf("expected page index 1 after Right arrow, got %d", a.mangaPageIndex.Peek())
+	}
+	h, ok := mangastore.FindHistory(a.mangaHistory.Peek(), "m2")
+	if !ok || h.Chapter != "2" || h.Page != 1 || len(savedHist) == 0 {
+		t.Fatalf("expected manga history updated to Ch 2 Page 1, got %+v (ok=%v)", h, ok)
+	}
+
+	if u := tester.Untracked(); len(u) != 0 {
+		t.Fatalf("unexpected untracked signal reads: %v", u)
+	}
+	if ow := tester.OwnedWrites(); len(ow) != 0 {
+		t.Fatalf("unexpected owned writes: %v", ow)
 	}
 }

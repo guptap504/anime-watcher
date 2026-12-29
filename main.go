@@ -14,6 +14,7 @@ import (
 	"aniwatch-mygo/internal/app"
 	"aniwatch-mygo/internal/desktop"
 	"aniwatch-mygo/internal/history"
+	"aniwatch-mygo/internal/mangastore"
 	"aniwatch-mygo/internal/miruro"
 	"aniwatch-mygo/internal/mpv"
 	"aniwatch-mygo/internal/subs"
@@ -187,13 +188,18 @@ func main() {
 				Quit: func() {
 					mygo.App.Quit()
 				},
-				CheckUpdates: updater.CheckForUpdates,
-				HasIINA:      mpv.HasIINA(),
-				OpenIINA:     mpv.OpenInIINA,
-				LoadHistory:  history.Load,
-				SaveHistory:  history.Save,
-				LoadSubs:     subs.Load,
-				SaveSubs:     subs.Save,
+				CheckUpdates:     updater.CheckForUpdates,
+				OpenExternal:     func(u string) { _ = mygo.Shell.OpenExternal(u) },
+				HasIINA:          mpv.HasIINA(),
+				OpenIINA:         mpv.OpenInIINA,
+				LoadHistory:      history.Load,
+				SaveHistory:      history.Save,
+				LoadSubs:         subs.Load,
+				SaveSubs:         subs.Save,
+				LoadMangaHistory: mangastore.LoadHistory,
+				SaveMangaHistory: mangastore.SaveHistory,
+				LoadMangaSubs:    mangastore.LoadSubs,
+				SaveMangaSubs:    mangastore.SaveSubs,
 			},
 		})
 

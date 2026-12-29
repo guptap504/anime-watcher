@@ -19,6 +19,8 @@ import (
 	"aniwatch-mygo/internal/cast"
 	"aniwatch-mygo/internal/history"
 	"aniwatch-mygo/internal/imgcache"
+	"aniwatch-mygo/internal/mangadex"
+	"aniwatch-mygo/internal/mangastore"
 	"aniwatch-mygo/internal/miruro"
 	"aniwatch-mygo/internal/mpv"
 	"aniwatch-mygo/internal/subs"
@@ -43,6 +45,7 @@ const (
 	PageHistory
 	PageSearch
 	PageWatch
+	PageRead
 )
 
 // SubFilter filters the Subscribed library view.
@@ -85,15 +88,20 @@ type FetchFunc func(ctx context.Context, targetURL, referer, origin string) ([]b
 type WindowHooks struct {
 	SetFullScreen func(bool)
 	IsFullScreen  func() bool
-	SetTitle      func(string)
-	Quit          func()
-	CheckUpdates  func()
-	OpenIINA      func(st miruro.PlayableStream, title string, startSec float64) error
-	HasIINA       bool
-	LoadHistory   func() []history.Entry
-	SaveHistory   func([]history.Entry) error
-	LoadSubs      func() []subs.Subscription
-	SaveSubs      func([]subs.Subscription) error
+	SetTitle         func(string)
+	Quit             func()
+	CheckUpdates     func()
+	OpenExternal     func(string)
+	OpenIINA         func(st miruro.PlayableStream, title string, startSec float64) error
+	HasIINA          bool
+	LoadHistory      func() []history.Entry
+	SaveHistory      func([]history.Entry) error
+	LoadSubs         func() []subs.Subscription
+	SaveSubs         func([]subs.Subscription) error
+	LoadMangaHistory func() []mangastore.HistoryEntry
+	SaveMangaHistory func([]mangastore.HistoryEntry) error
+	LoadMangaSubs    func() []mangastore.Subscription
+	SaveMangaSubs    func([]mangastore.Subscription) error
 }
 
 // Options configures a new App controller.
@@ -102,6 +110,7 @@ type Options struct {
 	Cast         cast.Controller
 	Fetch        FetchFunc
 	AniList      *anilist.Client
+	MangaDex     *mangadex.Client
 	ImageCache   *imgcache.Cache
 	Hooks        WindowHooks
 	DisableLoops bool // used by headless unit tests that drive state directly
@@ -113,12 +122,14 @@ type App struct {
 	cast     cast.Controller
 	fetch    FetchFunc
 	al       *anilist.Client
+	md       *mangadex.Client
 	imgCache *imgcache.Cache
 	hooks    WindowHooks
 	noLoops  bool
 	hasIINA  bool
 
 	// Navigation & Browse state
+	contentKind         *ui.Signal[ContentKind]
 	page                *ui.Signal[Page]
 	lastBrowsePage      Page
 	subFilter           *ui.Signal[SubFilter]
@@ -186,6 +197,37 @@ type App struct {
 	castError       *ui.Signal[string]
 	castStatus      *ui.Signal[cast.Status]
 
+	// Manga state
+	mangaPopular        *ui.Signal[[]mangadex.Manga]
+	mangaRecent         *ui.Signal[[]mangadex.Manga]
+	mangaTopRated       *ui.Signal[[]mangadex.Manga]
+	mangaLoadingHome    *ui.Signal[bool]
+	mangaHomeError      *ui.Signal[string]
+	mangaResults        *ui.Signal[[]mangadex.Manga]
+	mangaLoadingSearch  *ui.Signal[bool]
+	mangaError          *ui.Signal[string]
+	mangaHistory        *ui.Signal[[]mangastore.HistoryEntry]
+	mangaSubs           *ui.Signal[[]mangastore.Subscription]
+	mangaRefreshingSubs *ui.Signal[bool]
+	mangaDetailOpen     *ui.Signal[bool]
+	mangaDetailItem     *ui.Signal[*mangadex.Manga]
+	mangaDetailChapters *ui.Signal[[]mangadex.Chapter]
+	mangaDetailLoading  *ui.Signal[bool]
+	mangaDetailError    *ui.Signal[string]
+	currentManga        *ui.Signal[*mangadex.Manga]
+	mangaChapters       *ui.Signal[[]mangadex.Chapter]
+	selectedChapter     *ui.Signal[int]
+	mangaPageURLs       *ui.Signal[[]string]
+	mangaPageIndex      *ui.Signal[int]
+	mangaLoadingPages   *ui.Signal[bool]
+	mangaReaderError    *ui.Signal[string]
+	readerMode          *ui.Signal[ReaderMode]
+	mangaDrawerOpen     *ui.Signal[bool]
+	mangaSearchGen      atomic.Uint64
+	mangaDetailGen      atomic.Uint64
+	mangaPagesGen       atomic.Uint64
+	mangaInitOnce       sync.Once
+
 	// Video display bitmap (updated zero-copy via Bitmap.Update on the UI thread).
 	videoBmp *ui.Bitmap
 
@@ -248,9 +290,13 @@ func New(opts Options) *App {
 	if alClient == nil {
 		alClient = anilist.NewClient()
 	}
+	mdClient := opts.MangaDex
+	if mdClient == nil {
+		mdClient = mangadex.NewClient()
+	}
 	cache := opts.ImageCache
 	if cache == nil {
-		cache = imgcache.New("", 160, 6)
+		cache = imgcache.New("", 180, 6)
 	}
 	hooks := opts.Hooks
 	if hooks.LoadHistory == nil {
@@ -265,6 +311,18 @@ func New(opts Options) *App {
 	if hooks.SaveSubs == nil {
 		hooks.SaveSubs = subs.Save
 	}
+	if hooks.LoadMangaHistory == nil {
+		hooks.LoadMangaHistory = mangastore.LoadHistory
+	}
+	if hooks.SaveMangaHistory == nil {
+		hooks.SaveMangaHistory = mangastore.SaveHistory
+	}
+	if hooks.LoadMangaSubs == nil {
+		hooks.LoadMangaSubs = mangastore.LoadSubs
+	}
+	if hooks.SaveMangaSubs == nil {
+		hooks.SaveMangaSubs = mangastore.SaveSubs
+	}
 	if hooks.OpenIINA == nil {
 		hooks.OpenIINA = mpv.OpenInIINA
 		hooks.HasIINA = mpv.HasIINA()
@@ -277,10 +335,12 @@ func New(opts Options) *App {
 		cast:                castCtrl,
 		fetch:               fetchFn,
 		al:                  alClient,
+		md:                  mdClient,
 		imgCache:            cache,
 		hooks:               hooks,
 		noLoops:             opts.DisableLoops,
 		hasIINA:             hooks.HasIINA,
+		contentKind:         ui.NewSignal(KindAnime),
 		page:                ui.NewSignal(PageHome),
 		lastBrowsePage:      PageHome,
 		subFilter:           ui.NewSignal(SubFilterAll),
@@ -335,6 +395,31 @@ func New(opts Options) *App {
 		castManualAddr:      ui.NewSignal(""),
 		castError:           ui.NewSignal(""),
 		castStatus:          ui.NewSignal(cast.Status{}),
+		mangaPopular:        ui.NewSignalFunc[[]mangadex.Manga](nil, nil),
+		mangaRecent:         ui.NewSignalFunc[[]mangadex.Manga](nil, nil),
+		mangaTopRated:       ui.NewSignalFunc[[]mangadex.Manga](nil, nil),
+		mangaLoadingHome:    ui.NewSignal(false),
+		mangaHomeError:      ui.NewSignal(""),
+		mangaResults:        ui.NewSignalFunc[[]mangadex.Manga](nil, nil),
+		mangaLoadingSearch:  ui.NewSignal(false),
+		mangaError:          ui.NewSignal(""),
+		mangaHistory:        ui.NewSignalFunc[[]mangastore.HistoryEntry](nil, nil),
+		mangaSubs:           ui.NewSignalFunc[[]mangastore.Subscription](nil, nil),
+		mangaRefreshingSubs: ui.NewSignal(false),
+		mangaDetailOpen:     ui.NewSignal(false),
+		mangaDetailItem:     ui.NewSignalFunc[*mangadex.Manga](nil, nil),
+		mangaDetailChapters: ui.NewSignalFunc[[]mangadex.Chapter](nil, nil),
+		mangaDetailLoading:  ui.NewSignal(false),
+		mangaDetailError:    ui.NewSignal(""),
+		currentManga:        ui.NewSignalFunc[*mangadex.Manga](nil, nil),
+		mangaChapters:       ui.NewSignalFunc[[]mangadex.Chapter](nil, nil),
+		selectedChapter:     ui.NewSignal(-1),
+		mangaPageURLs:       ui.NewSignalFunc[[]string](nil, nil),
+		mangaPageIndex:      ui.NewSignal(0),
+		mangaLoadingPages:   ui.NewSignal(false),
+		mangaReaderError:    ui.NewSignal(""),
+		readerMode:          ui.NewSignal(ReaderSinglePage),
+		mangaDrawerOpen:     ui.NewSignal(false),
 		videoBmp:            ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 2, 2))),
 		anilistToMiruro:     make(map[string]string),
 		stageW:              960,
@@ -357,6 +442,12 @@ func New(opts Options) *App {
 		for _, s := range savedSubs {
 			a.rememberIDMapping(s.AnilistID, s.ID)
 		}
+	}
+	if savedMH := hooks.LoadMangaHistory(); len(savedMH) > 0 {
+		a.mangaHistory.Set(savedMH)
+	}
+	if savedMS := hooks.LoadMangaSubs(); len(savedMS) > 0 {
+		a.mangaSubs.Set(savedMS)
 	}
 
 	if err := a.mpv.Init(); err != nil {
@@ -536,8 +627,11 @@ func (a *App) SetHeroIndex(idx int) {
 func (a *App) FocusSearch() {
 	if a.page.Peek() == PageWatch {
 		a.BackFromWatch()
+	} else if a.page.Peek() == PageRead {
+		a.BackFromReader()
 	}
 	a.detailOpen.Set(false)
+	a.mangaDetailOpen.Set(false)
 	if a.searchInput.Valid() {
 		a.searchInput.Focus()
 	}
@@ -1434,6 +1528,10 @@ func (a *App) recordHistoryPlay(ep string, posSec, durSec float64) {
 // --- Search & Playback Actions ---
 
 func (a *App) SubmitSearch() {
+	if a.contentKind.Peek() == KindManga {
+		a.SubmitMangaSearch()
+		return
+	}
 	q := strings.TrimSpace(a.searchQuery.Peek())
 	if q == "" {
 		return
@@ -1486,7 +1584,9 @@ func (a *App) SubmitSearch() {
 func (a *App) ClearSearch() {
 	a.searchQuery.Set("")
 	a.results.Set(nil)
+	a.mangaResults.Set(nil)
 	a.errorText.Set("")
+	a.mangaError.Set("")
 	if a.page.Peek() == PageSearch {
 		a.Navigate(a.lastBrowsePage)
 	}
@@ -1778,7 +1878,7 @@ func (a *App) ToggleDrawer() {
 }
 
 func (a *App) ToggleFullscreen() {
-	if a.page.Peek() != PageWatch {
+	if a.page.Peek() != PageWatch && a.page.Peek() != PageRead {
 		return
 	}
 	next := !a.fullscreen.Peek()
@@ -2073,6 +2173,17 @@ func (a *App) updateWindowTitle() {
 }
 
 func (a *App) mediaWindowTitle() string {
+	if a.page.Peek() == PageRead {
+		cur := a.currentManga.Peek()
+		chs := a.mangaChapters.Peek()
+		idx := a.selectedChapter.Peek()
+		if cur != nil && idx >= 0 && idx < len(chs) {
+			return fmt.Sprintf("%s — Chapter %s", cur.Title, chs[idx].Chapter)
+		}
+		if cur != nil {
+			return cur.Title
+		}
+	}
 	if a.page.Peek() == PageWatch {
 		cur := a.currentAnime.Peek()
 		epIdx := a.selectedEp.Peek()

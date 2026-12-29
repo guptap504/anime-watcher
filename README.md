@@ -9,6 +9,9 @@ A fast, native Netflix-style desktop anime streaming app built in pure Go (`CGO_
   - **Subscribed:** Track ongoing & upcoming shows with live AniList airing countdowns (`Today` / `Tomorrow` / `This Week`), `NEW EP` badges, and filter pills.
   - **History:** Recency-grouped watch history with exact episode & timestamp resume and per-episode watched markers.
   - **Show Detail Modal:** Banner art, metadata, prequel/sequel related seasons, episode grid, and one-click subscribe.
+- **Built-in Manga Section (MangaDex):**
+  - Top-bar **`Anime | Manga`** switcher sharing Home, Subscribed (`NEW CH` badges), History, and Search.
+  - Native GPU Manga Reader supporting **Single-Page** and **Vertical Scroll** modes, exact chapter + page resume, page prefetching, and automatic external link handoff for licensed chapters.
 - **Embedded Native Player (`libmpv`):**
   - Full-window Watch Mode with slide-over Episodes drawer, click-and-drag seekbar, Sub/Dub switcher, multi-server automatic failover, quality picker, Auto-Play Next Episode countdown, and auto-hiding fullscreen HUD (`Esc` exits fullscreen).
 - **Chromecast & Google TV Support:**

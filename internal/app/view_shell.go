@@ -20,6 +20,8 @@ func (a *App) View() {
 			a.ExitFullscreen()
 		} else if a.castDialogOpen.Peek() {
 			a.CloseCastPicker()
+		} else if a.mangaDetailOpen.Peek() {
+			a.CloseMangaDetail()
 		} else if a.detailOpen.Peek() {
 			a.CloseDetail()
 		}
@@ -29,30 +31,41 @@ func (a *App) View() {
 	ui.Shortcut(ui.Cmd, ui.KeyB, func() {
 		if a.page.Peek() == PageWatch {
 			a.ToggleDrawer()
+		} else if a.page.Peek() == PageRead {
+			a.mangaDrawerOpen.Set(!a.mangaDrawerOpen.Peek())
 		}
 	})
 	ui.Shortcut(ui.Cmd, ui.KeyQ, func() { a.Quit() })
 
-	// Playback shortcuts (only active in Watch Mode when no modal is open)
+	// Playback & Reader shortcuts (only active in Watch/Read Mode when no modal is open)
 	inWatch := func() bool {
 		return a.page.Peek() == PageWatch && !a.detailOpen.Peek() && !a.castDialogOpen.Peek()
+	}
+	inRead := func() bool {
+		return a.page.Peek() == PageRead && !a.mangaDetailOpen.Peek()
 	}
 	ui.Shortcut(0, ui.KeySpace, func() {
 		if inWatch() {
 			a.BumpHUD()
 			a.TogglePause()
+		} else if inRead() {
+			a.NextMangaPage()
 		}
 	})
 	ui.Shortcut(0, ui.KeyLeft, func() {
 		if inWatch() {
 			a.BumpHUD()
 			a.SeekRel(-10)
+		} else if inRead() {
+			a.PrevMangaPage()
 		}
 	})
 	ui.Shortcut(0, ui.KeyRight, func() {
 		if inWatch() {
 			a.BumpHUD()
 			a.SeekRel(10)
+		} else if inRead() {
+			a.NextMangaPage()
 		}
 	})
 	ui.Shortcut(0, ui.KeyUp, func() {
@@ -80,7 +93,7 @@ func (a *App) View() {
 		}
 	})
 	ui.Shortcut(0, ui.KeyF, func() {
-		if inWatch() {
+		if inWatch() || inRead() {
 			a.ToggleFullscreen()
 		}
 	})
@@ -88,12 +101,16 @@ func (a *App) View() {
 		if inWatch() {
 			a.BumpHUD()
 			a.NextEpisode()
+		} else if inRead() {
+			a.NextMangaChapter()
 		}
 	})
 	ui.Shortcut(0, ui.KeyP, func() {
 		if inWatch() {
 			a.BumpHUD()
 			a.PrevEpisode()
+		} else if inRead() {
+			a.PrevMangaChapter()
 		}
 	})
 
@@ -106,13 +123,21 @@ func (a *App) View() {
 					a.viewWatchMode()
 				},
 				func() {
-					a.viewBrowseShell()
+					ui.Show(func() bool { return a.page.Get() == PageRead },
+						func() {
+							a.viewMangaReader()
+						},
+						func() {
+							a.viewBrowseShell()
+						},
+					)
 				},
 			)
 		})
 
 	// Global dialogs
 	a.viewDetailDialog()
+	a.viewMangaDetailDialog()
 	a.viewCastDialog()
 	ui.AlertDialog(
 		a.confirmClearHistory,
@@ -124,12 +149,31 @@ func (a *App) View() {
 }
 
 func (a *App) viewBrowseShell() {
+	type browseKey struct {
+		kind ContentKind
+		page Page
+	}
 	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
 		a.viewTopNavbar()
 
 		ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
-			ui.DynamicOn(a.page.Get, func(p Page) {
-				switch p {
+			ui.DynamicOn(func() browseKey {
+				return browseKey{kind: a.contentKind.Get(), page: a.page.Get()}
+			}, func(bk browseKey) {
+				if bk.kind == KindManga {
+					switch bk.page {
+					case PageHome:
+						a.viewMangaHomePage()
+					case PageSubscribed:
+						a.viewMangaSubscribedPage()
+					case PageHistory:
+						a.viewMangaHistoryPage()
+					case PageSearch:
+						a.viewMangaSearchPage()
+					}
+					return
+				}
+				switch bk.page {
 				case PageHome:
 					a.viewHomePage()
 				case PageSubscribed:
@@ -162,10 +206,18 @@ func (a *App) viewTopNavbar() {
 				).
 				OnClick(func() { a.Navigate(PageHome) })
 
+			// Anime | Manga segmented switcher
+			a.viewContentKindToggle()
+
 			// Primary nav tabs
 			ui.Row().Style(s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
 				a.viewNavTab("Home", PageHome, nil)
-				a.viewNavTab("Subscribed", PageSubscribed, func() int { return a.TotalNewSubscribedEpisodes() })
+				a.viewNavTab("Subscribed", PageSubscribed, func() int {
+					if a.contentKind.Get() == KindManga {
+						return a.TotalNewSubscribedMangaChapters()
+					}
+					return a.TotalNewSubscribedEpisodes()
+				})
 				a.viewNavTab("History", PageHistory, nil)
 			})
 
@@ -185,14 +237,24 @@ func (a *App) viewTopNavbar() {
 					OnClick(func() { a.OpenCastPicker() })
 			})
 
-			// Now Playing mini-pill (returns straight to Watch Mode if a show is loaded)
-			ui.Show(func() bool { return a.currentAnime.Get() != nil }, func() {
+			// Now Playing / Now Reading mini-pill
+			ui.Show(func() bool {
+				if a.contentKind.Get() == KindManga {
+					return a.currentManga.Get() != nil
+				}
+				return a.currentAnime.Get() != nil
+			}, func() {
 				ui.Button(func() string {
-					cur := a.currentAnime.Get()
-					if cur == nil {
+					if a.contentKind.Get() == KindManga {
+						if cur := a.currentManga.Get(); cur != nil {
+							return "📖 " + truncateText(cur.Title, 18)
+						}
 						return ""
 					}
-					return "▶ " + truncateText(cur.Title, 20)
+					if cur := a.currentAnime.Get(); cur != nil {
+						return "▶ " + truncateText(cur.Title, 18)
+					}
+					return ""
 				}).
 					Label("Return to player").
 					Style(
@@ -201,19 +263,25 @@ func (a *App) viewTopNavbar() {
 						s.BorderWidth(1), s.BorderColor(colAccent), s.Cursor(s.CursorPointer),
 						s.Hover(s.Background(colAccent)),
 					).
-					OnClick(func() { a.ReturnToPlayer() })
+					OnClick(func() {
+						if a.contentKind.Peek() == KindManga {
+							a.ReturnToReader()
+						} else {
+							a.ReturnToPlayer()
+						}
+					})
 			})
 
 			// Search bar
 			ui.Row().
 				Style(
-					s.Width(270), s.Align(s.Center), s.Gap(4), s.NoShrink(true),
+					s.Width(250), s.Align(s.Center), s.Gap(4), s.NoShrink(true),
 					s.Background(colCardBg), s.Radius(8),
 					s.BorderWidth(1), s.BorderColor(colBorder), s.Padding(2, 6, 2, 10),
 				).
 				Children(func() {
 					ti := ui.TextInput(a.searchQuery).
-						Placeholder("Search anime... (⌘K)").
+						Placeholder("Search... (⌘K)").
 						OnSubmit(func() { a.SubmitSearch() })
 					ti.Style(
 						s.Grow(1), s.MinWidth(80),
@@ -231,18 +299,20 @@ func (a *App) viewTopNavbar() {
 					})
 
 					ui.Button(func() string {
-						if a.loadingSearch.Get() {
+						if a.loadingSearch.Get() || a.mangaLoadingSearch.Get() {
 							return "..."
 						}
 						return "Go"
 					}).
 						Style(stBtnPrimary, s.Padding(4, 10), s.FontSize(11.5)).
-						Disabled(a.loadingSearch).
+						Disabled(func() bool { return a.loadingSearch.Get() || a.mangaLoadingSearch.Get() }).
 						OnClick(func() { a.SubmitSearch() })
 				})
 
-			// Global Sub / Dub toggle
-			a.viewModeToggle()
+			// Global Sub / Dub toggle (Anime mode only)
+			ui.Show(func() bool { return a.contentKind.Get() == KindAnime }, func() {
+				a.viewModeToggle()
+			})
 
 			// Cross-platform Check for Updates button (useful on Windows/Linux alongside macOS menu)
 			if a.hooks.CheckUpdates != nil {
@@ -291,6 +361,39 @@ func (a *App) viewNavTab(label string, target Page, badgeFn func() int) {
 						})
 				})
 			}
+		})
+}
+
+func (a *App) viewContentKindToggle() {
+	ui.Row().
+		Style(
+			s.Background(colCardBg), s.Radius(8), s.Padding(2),
+			s.BorderWidth(1), s.BorderColor(colBorder), s.Gap(2), s.NoShrink(true),
+		).
+		Children(func() {
+			seg := func(label string, k ContentKind) {
+				ui.Button(label).
+					Label("Switch to "+label).
+					Style(
+						s.Padding(5, 11), s.Radius(6), s.FontSize(12), s.FontWeight(s.Semibold),
+						s.BorderWidth(0), s.Cursor(s.CursorPointer),
+						s.Background(func() s.Color {
+							if a.contentKind.Get() == k {
+								return colAccent
+							}
+							return s.Transparent
+						}),
+						s.TextColor(func() s.Color {
+							if a.contentKind.Get() == k {
+								return colWhite
+							}
+							return colTextMuted
+						}),
+					).
+					OnClick(func() { a.SetContentKind(k) })
+			}
+			seg("Anime", KindAnime)
+			seg("Manga", KindManga)
 		})
 }
 
