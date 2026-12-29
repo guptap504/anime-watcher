@@ -482,6 +482,7 @@ func (a *App) StartBackground() {
 		return
 	}
 	a.bgOnce.Do(func() {
+		go a.imgCache.PruneDisk(imgcache.DefaultMaxDiskBytes, imgcache.DefaultDiskTTL)
 		a.prefetchHistoryAndSubImages()
 		a.LoadHomeFeed()
 		if len(a.subscriptions.Peek()) > 0 {

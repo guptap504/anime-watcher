@@ -12,12 +12,20 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/egoist/mygo/ui"
 	_ "golang.org/x/image/webp"
+)
+
+const (
+	// DefaultMaxDiskBytes caps the on-disk image cache at 200 MB (LRU evicted).
+	DefaultMaxDiskBytes int64 = 200 * 1024 * 1024
+	// DefaultDiskTTL expires cached images not accessed for 30 days.
+	DefaultDiskTTL = 30 * 24 * time.Hour
 )
 
 var defaultImageHTTP = &http.Client{
@@ -64,11 +72,12 @@ func FetchHTTP(ctx context.Context, targetURL, referer, origin string) ([]byte, 
 // FetchFunc matches miruro.Fetch for downloading image bytes.
 type FetchFunc func(ctx context.Context, targetURL, referer, origin string) ([]byte, int, error)
 
-// Cache is a two-tier (bounded in-memory LRU + disk) decoded bitmap cache.
+// Cache is a two-tier (bounded in-memory LRU + bounded/TTL disk) decoded bitmap cache.
 type Cache struct {
-	dir    string
-	maxMem int
-	sem    chan struct{}
+	dir     string
+	maxMem  int
+	diskTTL time.Duration
+	sem     chan struct{}
 
 	mu       sync.Mutex
 	mem      map[string]*ui.Bitmap
@@ -99,6 +108,7 @@ func New(dir string, maxMem, maxConcurrent int) *Cache {
 	return &Cache{
 		dir:      dir,
 		maxMem:   maxMem,
+		diskTTL:  DefaultDiskTTL,
 		sem:      make(chan struct{}, maxConcurrent),
 		mem:      make(map[string]*ui.Bitmap, maxMem),
 		inflight: make(map[string]struct{}),
@@ -159,14 +169,21 @@ func (c *Cache) LoadOrFetch(ctx context.Context, url string, maxDim int, fetchFn
 		c.mu.Unlock()
 	}()
 
-	// Try L2 disk cache first (no semaphore wait needed for fast local read).
+	// Try L2 disk cache first (respecting diskTTL and updating mtime for LRU).
 	diskPath := filepath.Join(c.dir, diskHash(url)+".img")
-	if raw, err := os.ReadFile(diskPath); err == nil && len(raw) > 0 {
-		if bmp, decErr := ui.DecodeBitmapScaled(raw, maxDim); decErr == nil && bmp != nil {
-			c.putMem(k, bmp)
-			return bmp, true, nil
+	if info, statErr := os.Stat(diskPath); statErr == nil && !info.IsDir() {
+		expired := c.diskTTL > 0 && time.Since(info.ModTime()) > c.diskTTL
+		if expired {
+			_ = os.Remove(diskPath)
+		} else if raw, err := os.ReadFile(diskPath); err == nil && len(raw) > 0 {
+			if bmp, decErr := ui.DecodeBitmapScaled(raw, maxDim); decErr == nil && bmp != nil {
+				now := time.Now()
+				_ = os.Chtimes(diskPath, now, now)
+				c.putMem(k, bmp)
+				return bmp, true, nil
+			}
+			_ = os.Remove(diskPath)
 		}
-		_ = os.Remove(diskPath)
 	}
 
 	if fetchFn == nil {
@@ -220,6 +237,80 @@ func (c *Cache) Snapshot() map[string]*ui.Bitmap {
 // Key exposes the composite cache key (url#maxDim) used in Snapshot maps.
 func Key(url string, maxDim int) string {
 	return cacheKey(url, maxDim)
+}
+
+// PruneDisk removes expired cached files (older than maxAge), orphaned temp files,
+// and evicts the least-recently-used files if total size exceeds maxBytes.
+func (c *Cache) PruneDisk(maxBytes int64, maxAge time.Duration) (removed int, freedBytes int64) {
+	entries, err := os.ReadDir(c.dir)
+	if err != nil {
+		return 0, 0
+	}
+
+	type diskFile struct {
+		path    string
+		size    int64
+		modTime time.Time
+	}
+
+	now := time.Now()
+	var kept []diskFile
+	var totalBytes int64
+
+	for _, de := range entries {
+		if de.IsDir() {
+			continue
+		}
+		name := de.Name()
+		full := filepath.Join(c.dir, name)
+		info, err := de.Info()
+		if err != nil {
+			continue
+		}
+		// Remove orphaned temp files older than 5 minutes.
+		if strings.HasSuffix(name, ".tmp") {
+			if now.Sub(info.ModTime()) > 5*time.Minute {
+				if os.Remove(full) == nil {
+					removed++
+					freedBytes += info.Size()
+				}
+			}
+			continue
+		}
+		if !strings.HasSuffix(name, ".img") {
+			continue
+		}
+		if maxAge > 0 && now.Sub(info.ModTime()) > maxAge {
+			if os.Remove(full) == nil {
+				removed++
+				freedBytes += info.Size()
+			}
+			continue
+		}
+		kept = append(kept, diskFile{
+			path:    full,
+			size:    info.Size(),
+			modTime: info.ModTime(),
+		})
+		totalBytes += info.Size()
+	}
+
+	if maxBytes > 0 && totalBytes > maxBytes {
+		sort.Slice(kept, func(i, j int) bool {
+			return kept[i].modTime.Before(kept[j].modTime)
+		})
+		for _, f := range kept {
+			if totalBytes <= maxBytes {
+				break
+			}
+			if os.Remove(f.path) == nil {
+				totalBytes -= f.size
+				removed++
+				freedBytes += f.size
+			}
+		}
+	}
+	return removed, freedBytes
 }
 
 func (c *Cache) putMem(k string, bmp *ui.Bitmap) {

@@ -6,8 +6,11 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func makeTinyPNG(t *testing.T) []byte {
@@ -61,5 +64,45 @@ func TestCacheMemoryAndDisk(t *testing.T) {
 	}
 	if fetches.Load() != 1 {
 		t.Fatalf("expected 0 extra network fetches after disk hit, got %d", fetches.Load())
+	}
+}
+
+func TestPruneDiskTTLAndSizeCap(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+
+	writeImg := func(name string, size int, age time.Duration) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, bytes.Repeat([]byte("x"), size), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ts := now.Add(-age)
+		if err := os.Chtimes(p, ts, ts); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	expired := writeImg("old.img", 100, 40*24*time.Hour)
+	oldestKept := writeImg("lru1.img", 100, 10*24*time.Hour)
+	middleKept := writeImg("lru2.img", 100, 5*24*time.Hour)
+	newestKept := writeImg("lru3.img", 100, 1*time.Hour)
+
+	c := New(dir, 4, 2)
+	removed, freed := c.PruneDisk(200, 30*24*time.Hour)
+	if removed != 2 || freed != 200 {
+		t.Fatalf("expected 2 files / 200 bytes pruned (1 expired + 1 LRU), got removed=%d freed=%d", removed, freed)
+	}
+	if _, err := os.Stat(expired); !os.IsNotExist(err) {
+		t.Fatalf("expected expired file removed")
+	}
+	if _, err := os.Stat(oldestKept); !os.IsNotExist(err) {
+		t.Fatalf("expected oldest LRU file removed")
+	}
+	if _, err := os.Stat(middleKept); err != nil {
+		t.Fatalf("expected middle file kept: %v", err)
+	}
+	if _, err := os.Stat(newestKept); err != nil {
+		t.Fatalf("expected newest file kept: %v", err)
 	}
 }
