@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"runtime"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -128,47 +129,52 @@ func main() {
 	mygo.Use(updater.Plugin)
 
 	mygo.App.WhenReady(func() {
-		mygo.App.SetMenu(mygo.NewMenu([]*mygo.MenuItem{
-			{
-				Label: "Anime Watcher",
-				Submenu: []*mygo.MenuItem{
-					{Role: mygo.RoleAbout},
-					updater.MenuItem(),
-					mygo.Separator(),
-					{Role: mygo.RoleHide},
-					{Role: mygo.RoleHideOthers},
-					{Role: mygo.RoleUnhide},
-					mygo.Separator(),
-					{Role: mygo.RoleQuit},
+		if runtime.GOOS == "darwin" {
+			mygo.App.SetMenu(mygo.NewMenu([]*mygo.MenuItem{
+				{
+					Label: "Anime Watcher",
+					Submenu: []*mygo.MenuItem{
+						{Role: mygo.RoleAbout},
+						updater.MenuItem(),
+						mygo.Separator(),
+						{Role: mygo.RoleHide},
+						{Role: mygo.RoleHideOthers},
+						{Role: mygo.RoleUnhide},
+						mygo.Separator(),
+						{Role: mygo.RoleQuit},
+					},
 				},
-			},
-			{
-				Label: "Edit",
-				Submenu: []*mygo.MenuItem{
-					{Role: mygo.RoleUndo},
-					{Role: mygo.RoleRedo},
-					mygo.Separator(),
-					{Role: mygo.RoleCut},
-					{Role: mygo.RoleCopy},
-					{Role: mygo.RolePaste},
-					{Role: mygo.RoleSelectAll},
+				{
+					Label: "Edit",
+					Submenu: []*mygo.MenuItem{
+						{Role: mygo.RoleUndo},
+						{Role: mygo.RoleRedo},
+						mygo.Separator(),
+						{Role: mygo.RoleCut},
+						{Role: mygo.RoleCopy},
+						{Role: mygo.RolePaste},
+						{Role: mygo.RoleSelectAll},
+					},
 				},
-			},
-			{
-				Label: "View",
-				Submenu: []*mygo.MenuItem{
-					{Role: mygo.RoleToggleFullScreen},
+				{
+					Label: "View",
+					Submenu: []*mygo.MenuItem{
+						{Role: mygo.RoleToggleFullScreen},
+					},
 				},
-			},
-			{
-				Label: "Window",
-				Submenu: []*mygo.MenuItem{
-					{Role: mygo.RoleMinimize},
-					{Role: mygo.RoleZoom},
-					{Role: mygo.RoleClose},
+				{
+					Label: "Window",
+					Submenu: []*mygo.MenuItem{
+						{Role: mygo.RoleMinimize},
+						{Role: mygo.RoleZoom},
+						{Role: mygo.RoleClose},
+					},
 				},
-			},
-		}))
+			}))
+		} else {
+			// Hide the in-window menu bar on Windows & Linux since all actions live in the ☰ hamburger menu.
+			mygo.App.SetMenu(nil)
+		}
 
 		controller = app.New(app.Options{
 			Hooks: app.WindowHooks{
