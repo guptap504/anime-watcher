@@ -57,16 +57,24 @@ func (a *App) viewDetailDialog() {
 								Style(s.Position(s.Absolute), s.Top(0), s.Left(0), s.Right(0), s.Bottom(0), ui.GradientFill(modalBannerGrad))
 
 							// Close button (top-right)
-							ui.Button("×").
+							ui.Box().
 								Label("Close details").
 								Style(
 									s.Position(s.Absolute), s.Top(14), s.Right(14), s.ZIndex(6),
-									s.Width(34), s.Height(34), s.Radius(999), s.Padding(0),
-									s.Background(colHudBg), s.TextColor(colWhite), s.FontSize(18),
+									s.Width(34), s.Height(34), s.Radius(999),
+									s.Align(s.Center), s.Justify(s.Center),
+									s.Background(colHudBg),
 									s.BorderWidth(1), s.BorderColor(colBorder), s.Cursor(s.CursorPointer),
 									s.Hover(s.Background(colCardHover)),
 								).
-								OnClick(func() { a.CloseDetail() })
+								OnClick(func() { a.CloseDetail() }).
+								Children(func() {
+									ui.Text("×").Style(
+										s.FontSize(18), s.FontWeight(s.Medium), s.TextColor(colWhite),
+										s.LineHeight(1), s.TextAlign(s.Center),
+										s.TextBoxTrim(s.TrimBoth), s.TextBoxEdge(s.EdgeCap, s.EdgeAlphabetic),
+									)
+								})
 
 							// Title + Primary CTAs anchored at bottom-left of banner
 							ui.Row().

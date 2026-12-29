@@ -388,8 +388,11 @@ func (a *App) viewContinueCard(h history.Entry) {
 							ui.Button("ⓘ").
 								Label("Details for "+h.Title).
 								Style(
+									s.Width(26), s.Height(26), s.Radius(999), s.Padding(0),
+									s.Align(s.Center), s.Justify(s.Center), s.TextAlign(s.Center),
+									s.LineHeight(1), s.TextBoxTrim(s.TrimBoth), s.TextBoxEdge(s.EdgeCap, s.EdgeAlphabetic),
 									s.Background(colHudBg), s.TextColor(colWhite), s.BorderWidth(0),
-									s.Radius(999), s.Padding(2, 7), s.FontSize(11.5), s.Cursor(s.CursorPointer),
+									s.FontSize(12), s.Cursor(s.CursorPointer),
 									s.Hover(s.Background(colCardHover)),
 								).
 								OnClick(func() { a.OpenDetail(entryFn().ToAnimeItem()) })
@@ -397,8 +400,11 @@ func (a *App) viewContinueCard(h history.Entry) {
 							ui.Button("×").
 								Label("Remove "+h.Title+" from Continue Watching").
 								Style(
+									s.Width(26), s.Height(26), s.Radius(999), s.Padding(0),
+									s.Align(s.Center), s.Justify(s.Center), s.TextAlign(s.Center),
+									s.LineHeight(1), s.TextBoxTrim(s.TrimBoth), s.TextBoxEdge(s.EdgeCap, s.EdgeAlphabetic),
 									s.Background(colHudBg), s.TextColor(colWhite), s.BorderWidth(0),
-									s.Radius(999), s.Padding(2, 7), s.FontSize(12), s.FontWeight(s.Bold), s.Cursor(s.CursorPointer),
+									s.FontSize(14), s.FontWeight(s.Bold), s.Cursor(s.CursorPointer),
 									s.Hover(s.Background(colAccent)),
 								).
 								OnClick(func() { a.DismissContinueWatching(id, h.Title) })
@@ -553,24 +559,31 @@ func (a *App) viewPosterCard(item miruro.AnimeItem, topBadge string, badgeCol s.
 					}
 
 					// Quick subscribe toggle pill (top-right)
-					ui.Button(func() string {
-						if isSub() {
-							return "✓"
-						}
-						return "+"
-					}).
+					ui.Box().
 						Label("Toggle subscribe "+item.Title).
 						Style(
 							s.Position(s.Absolute), s.Top(6), s.Right(6),
-							s.Width(26), s.Height(26), s.Radius(999),
-							s.Padding(0), s.FontSize(13), s.FontWeight(s.Bold),
-							s.Background(colHudBg), s.TextColor(colWhite),
-							s.BorderWidth(1), s.BorderColor(s.RGBA(255, 255, 255, 0.25)),
+							s.Width(28), s.Height(28), s.Radius(999),
+							s.Align(s.Center), s.Justify(s.Center),
+							s.Background(colHudBg),
+							s.BorderWidth(1), s.BorderColor(s.RGBA(255, 255, 255, 0.28)),
 							s.Cursor(s.CursorPointer),
 							s.Hover(s.Background(colAccent), s.BorderColor(colAccent)),
 							s.When(isSub, s.Background(colGreenPill), s.BorderColor(colGreen)),
 						).
-						OnClick(func() { a.ToggleSubscribe(item) })
+						OnClick(func() { a.ToggleSubscribe(item) }).
+						Children(func() {
+							ui.Text(func() string {
+								if isSub() {
+									return "✓"
+								}
+								return "+"
+							}).Style(
+								s.FontSize(15), s.FontWeight(s.Bold), s.TextColor(colWhite),
+								s.LineHeight(1), s.TextAlign(s.Center),
+								s.TextBoxTrim(s.TrimBoth), s.TextBoxEdge(s.EdgeCap, s.EdgeAlphabetic),
+							)
+						})
 
 					// Bottom score + ep count strip inside poster
 					ui.Row().
