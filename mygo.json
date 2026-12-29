@@ -2,7 +2,7 @@
   "name": "Anime Watcher",
   "slug": "anime-watcher",
   "identifier": "com.aniwatch.app",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "icon": "assets/AppIcon.png",
   "out": "dist",
   "updates": {
