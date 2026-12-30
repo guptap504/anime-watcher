@@ -124,6 +124,7 @@ func main() {
 	desktop.EnsureAppImageDesktopEntry()
 
 	var win *mygo.Window
+	var pipWin *mygo.Window
 	var controller *app.App
 
 	mygo.Use(updater.Plugin)
@@ -189,6 +190,82 @@ func main() {
 				SetTitle: func(t string) {
 					if win != nil {
 						win.SetTitle(t)
+					}
+				},
+				OpenPiP: func(view func()) {
+					if pipWin != nil {
+						pipWin.Show()
+						return
+					}
+					pipW, pipH := app.DefaultPiPW, app.DefaultPiPH
+					opts := mygo.WindowOptions{
+						Title:             "Picture-in-Picture",
+						Width:             pipW,
+						Height:            pipH,
+						UseContentSize:    true,
+						MinWidth:          app.PiPMinW,
+						MinHeight:         158,
+						MaxWidth:          app.PiPMaxW,
+						MaxHeight:         630,
+						TitleBarStyle:     mygo.TitleBarHidden,
+						HideWindowButtons: true,
+						AlwaysOnTop:       true,
+						Panel:             true,
+						SkipTaskbar:       true,
+						DisableMinimize:   true,
+						DisableMaximize:   true,
+						BackgroundColor:   "#040508",
+						Content:           ui.View(view),
+					}
+					if runtime.GOOS != "darwin" {
+						opts.CornerRadius = 12
+					}
+					if disp := mygo.Screen.PrimaryDisplay(); disp.WorkArea.Width > pipW && disp.WorkArea.Height > pipH {
+						px := disp.WorkArea.X + disp.WorkArea.Width - pipW - 24
+						py := disp.WorkArea.Y + disp.WorkArea.Height - pipH - 24
+						opts.Position = &mygo.Point{X: px, Y: py}
+					}
+					w := mygo.NewWindow(opts)
+					w.SetAspectRatio(16.0 / 9.0)
+					w.SetVisibleOnAllWorkspaces(true)
+					w.OnClosed(func() {
+						if pipWin == w {
+							pipWin = nil
+						}
+						controller.OnPiPWindowClosed()
+					})
+					pipWin = w
+				},
+				ClosePiP: func() {
+					if pipWin != nil {
+						w := pipWin
+						pipWin = nil
+						w.Close()
+					}
+				},
+				GetPiPBounds: func() (int, int, int, int) {
+					if pipWin == nil {
+						return 0, 0, app.DefaultPiPW, app.DefaultPiPH
+					}
+					r := pipWin.Bounds()
+					return r.X, r.Y, r.Width, r.Height
+				},
+				SetPiPBounds: func(x, y, w, h int) {
+					if pipWin != nil {
+						pipWin.SetBounds(mygo.Rectangle{X: x, Y: y, Width: w, Height: h})
+					}
+				},
+				CursorScreenPos: func() (int, int) {
+					p := mygo.Screen.CursorScreenPoint()
+					return p.X, p.Y
+				},
+				FocusMain: func() {
+					if win != nil {
+						if win.IsMinimized() {
+							win.Restore()
+						}
+						win.Show()
+						win.Focus()
 					}
 				},
 				Quit: func() {

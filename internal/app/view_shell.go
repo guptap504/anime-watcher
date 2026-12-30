@@ -16,7 +16,10 @@ func (a *App) View() {
 
 	// Global keyboard shortcuts
 	ui.Shortcut(0, ui.KeyEscape, func() {
-		if a.fullscreen.Peek() {
+		if a.playerSettingsOpen.Peek() {
+			a.playerSettingsOpen.Set(false)
+			a.resetHUDTimer()
+		} else if a.fullscreen.Peek() {
 			a.ExitFullscreen()
 		} else if a.castDialogOpen.Peek() {
 			a.CloseCastPicker()
@@ -37,7 +40,7 @@ func (a *App) View() {
 	})
 	ui.Shortcut(ui.Cmd, ui.KeyQ, func() { a.Quit() })
 
-	// Playback & Reader shortcuts (only active in Watch/Read Mode when no modal is open)
+	// Playback & Reader shortcuts (YouTube-style in Watch Mode when no modal is open)
 	inWatch := func() bool {
 		return a.page.Peek() == PageWatch && !a.detailOpen.Peek() && !a.castDialogOpen.Peek()
 	}
@@ -52,10 +55,28 @@ func (a *App) View() {
 			a.NextMangaPage()
 		}
 	})
-	ui.Shortcut(0, ui.KeyLeft, func() {
+	ui.Shortcut(0, ui.KeyK, func() {
+		if inWatch() {
+			a.BumpHUD()
+			a.TogglePause()
+		}
+	})
+	ui.Shortcut(0, ui.KeyJ, func() {
 		if inWatch() {
 			a.BumpHUD()
 			a.SeekRel(-10)
+		}
+	})
+	ui.Shortcut(0, ui.KeyL, func() {
+		if inWatch() {
+			a.BumpHUD()
+			a.SeekRel(10)
+		}
+	})
+	ui.Shortcut(0, ui.KeyLeft, func() {
+		if inWatch() {
+			a.BumpHUD()
+			a.SeekRel(-5)
 		} else if inRead() {
 			a.PrevMangaPage()
 		}
@@ -63,7 +84,7 @@ func (a *App) View() {
 	ui.Shortcut(0, ui.KeyRight, func() {
 		if inWatch() {
 			a.BumpHUD()
-			a.SeekRel(10)
+			a.SeekRel(5)
 		} else if inRead() {
 			a.NextMangaPage()
 		}
@@ -71,19 +92,25 @@ func (a *App) View() {
 	ui.Shortcut(0, ui.KeyUp, func() {
 		if inWatch() {
 			a.BumpHUD()
-			a.AdjustVolume(10)
+			a.AdjustVolume(5)
 		}
 	})
 	ui.Shortcut(0, ui.KeyDown, func() {
 		if inWatch() {
 			a.BumpHUD()
-			a.AdjustVolume(-10)
+			a.AdjustVolume(-5)
 		}
 	})
 	ui.Shortcut(0, ui.KeyM, func() {
 		if inWatch() {
 			a.BumpHUD()
 			a.ToggleMute()
+		}
+	})
+	ui.Shortcut(0, ui.KeyC, func() {
+		if inWatch() {
+			a.BumpHUD()
+			a.ToggleSub()
 		}
 	})
 	ui.Shortcut(0, ui.KeyS, func() {
@@ -97,12 +124,35 @@ func (a *App) View() {
 			a.ToggleFullscreen()
 		}
 	})
+	ui.Shortcut(0, ui.KeyT, func() {
+		if inWatch() {
+			a.BumpHUD()
+			a.ToggleDrawer()
+		}
+	})
+	ui.Shortcut(0, ui.KeyI, func() {
+		if inWatch() || a.pipOpen.Peek() {
+			a.TogglePiP()
+		}
+	})
+	ui.Shortcut(ui.Shift, ui.KeyN, func() {
+		if inWatch() {
+			a.BumpHUD()
+			a.NextEpisode()
+		}
+	})
 	ui.Shortcut(0, ui.KeyN, func() {
 		if inWatch() {
 			a.BumpHUD()
 			a.NextEpisode()
 		} else if inRead() {
 			a.NextMangaChapter()
+		}
+	})
+	ui.Shortcut(ui.Shift, ui.KeyP, func() {
+		if inWatch() {
+			a.BumpHUD()
+			a.PrevEpisode()
 		}
 	})
 	ui.Shortcut(0, ui.KeyP, func() {
@@ -113,6 +163,42 @@ func (a *App) View() {
 			a.PrevMangaChapter()
 		}
 	})
+	ui.Shortcut(ui.Shift, ui.KeyPeriod, func() {
+		if inWatch() {
+			a.BumpHUD()
+			a.StepPlaybackSpeed(1)
+		}
+	})
+	ui.Shortcut(ui.Shift, ui.KeyComma, func() {
+		if inWatch() {
+			a.BumpHUD()
+			a.StepPlaybackSpeed(-1)
+		}
+	})
+	ui.Shortcut(0, ui.KeyPeriod, func() {
+		if inWatch() {
+			a.BumpHUD()
+			a.FrameStep(1)
+		}
+	})
+	ui.Shortcut(0, ui.KeyComma, func() {
+		if inWatch() {
+			a.BumpHUD()
+			a.FrameStep(-1)
+		}
+	})
+	digitKeys := [10]ui.Key{
+		ui.Key0, ui.Key1, ui.Key2, ui.Key3, ui.Key4,
+		ui.Key5, ui.Key6, ui.Key7, ui.Key8, ui.Key9,
+	}
+	for d, k := range digitKeys {
+		pct := d * 10
+		ui.Shortcut(0, k, func() {
+			if inWatch() {
+				a.SeekToPercent(pct)
+			}
+		})
+	}
 
 	ui.Column().
 		Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(colAppBg)).

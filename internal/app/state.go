@@ -87,10 +87,16 @@ type FetchFunc func(ctx context.Context, targetURL, referer, origin string) ([]b
 
 // WindowHooks bridges native window operations and persistence.
 type WindowHooks struct {
-	SetFullScreen func(bool)
-	IsFullScreen  func() bool
-	SetTitle         func(string)
-	Quit             func()
+	SetFullScreen   func(bool)
+	IsFullScreen    func() bool
+	SetTitle        func(string)
+	OpenPiP         func(view func())
+	ClosePiP        func()
+	GetPiPBounds    func() (x, y, w, h int)
+	SetPiPBounds    func(x, y, w, h int)
+	CursorScreenPos func() (x, y int)
+	FocusMain       func()
+	Quit            func()
 	CheckUpdates     func()
 	OpenExternal     func(string)
 	OpenIINA         func(st miruro.PlayableStream, title string, startSec float64) error
@@ -187,10 +193,21 @@ type App struct {
 	errorText       *ui.Signal[string]
 	mpvError        *ui.Signal[string]
 
-	mpvStatus   *ui.Signal[mpv.Status]
-	volume      *ui.Signal[float64]
-	autoNext    *ui.Signal[bool]
-	autoNextSec *ui.Signal[int]
+	mpvStatus          *ui.Signal[mpv.Status]
+	volume             *ui.Signal[float64]
+	playbackSpeed      *ui.Signal[float64]
+	autoNext           *ui.Signal[bool]
+	autoNextSec        *ui.Signal[int]
+	playerSettingsOpen *ui.Signal[bool]
+	playerSettingsMenu *ui.Signal[string] // "main", "speed", "quality", "server"
+	seekHoverActive    *ui.Signal[bool]
+	seekHoverRatio     *ui.Signal[float32]
+	volumeHover        *ui.Signal[bool]
+	osdVisible         *ui.Signal[bool]
+	osdKind            *ui.Signal[string] // "play", "pause", "back", "fwd", "vol", "mute", "cc", "speed", "text"
+	osdText            *ui.Signal[string]
+	pipOpen            *ui.Signal[bool]
+	pipHovered         *ui.Signal[bool]
 
 	// Chromecast state
 	castDialogOpen  *ui.Signal[bool]
@@ -242,6 +259,13 @@ type App struct {
 
 	// Non-reactive internal tracking (accessed on UI thread unless noted).
 	seeking           bool
+	pipSeeking        bool
+	pipResizing       bool
+	pipResizeEdge     PiPResizeEdge
+	pipResizeStartCur [2]int
+	pipResizeStartBox [4]int
+	volDragging       bool
+	controlsHovered   bool
 	heroHovered       bool
 	pendingResumeEp   string
 	pendingResumePos  float64
@@ -250,6 +274,7 @@ type App struct {
 	autoFailoverCount int
 	lastSavedPos      float64
 	hudCancel         func()
+	osdCancel         func()
 	autoNextCancel    func()
 
 	searchGen atomic.Uint64
@@ -260,9 +285,12 @@ type App struct {
 	idMapMu         sync.RWMutex
 	anilistToMiruro map[string]string
 
-	stageMu sync.Mutex
-	stageW  float32
-	stageH  float32
+	stageMu   sync.Mutex
+	stageW    float32
+	stageH    float32
+	pipW      float32
+	pipH      float32
+	pipActive bool
 
 	// Video render double-buffering (owned by video loop goroutine; front buffer handed to UI).
 	renderMu   sync.Mutex
@@ -401,10 +429,21 @@ func New(opts Options) *App {
 		statusText:          ui.NewSignal("Pick a show from Home or search to start watching"),
 		errorText:           ui.NewSignal(""),
 		mpvError:            ui.NewSignal(""),
-		mpvStatus:           ui.NewSignal(mpv.Status{Volume: 100, SubVisible: true}),
-		volume:              ui.NewSignal(100.0),
-		autoNext:            ui.NewSignal(true),
-		autoNextSec:         ui.NewSignal(0),
+		mpvStatus:          ui.NewSignal(mpv.Status{Volume: 100, Speed: 1.0, SubVisible: true}),
+		volume:             ui.NewSignal(100.0),
+		playbackSpeed:      ui.NewSignal(1.0),
+		autoNext:           ui.NewSignal(true),
+		autoNextSec:        ui.NewSignal(0),
+		playerSettingsOpen: ui.NewSignal(false),
+		playerSettingsMenu: ui.NewSignal("main"),
+		seekHoverActive:    ui.NewSignal(false),
+		seekHoverRatio:     ui.NewSignal(float32(0)),
+		volumeHover:        ui.NewSignal(false),
+		osdVisible:         ui.NewSignal(false),
+		osdKind:            ui.NewSignal(""),
+		osdText:            ui.NewSignal(""),
+		pipOpen:            ui.NewSignal(false),
+		pipHovered:         ui.NewSignal(false),
 		castDialogOpen:      ui.NewSignal(false),
 		castDevices:         ui.NewSignalFunc[[]cast.Device](nil, nil),
 		castDiscovering:     ui.NewSignal(false),
@@ -502,6 +541,12 @@ func (a *App) StartBackground() {
 func (a *App) Shutdown() {
 	a.stopOnce.Do(func() {
 		a.cancelAutoNext()
+		if a.pipOpen.Peek() {
+			a.pipOpen.Set(false)
+			if a.hooks.ClosePiP != nil {
+				a.hooks.ClosePiP()
+			}
+		}
 		a.FlushLiveProgress()
 		a.cancelBase()
 		close(a.stopCh)
@@ -588,6 +633,8 @@ func (a *App) periodicLoop() {
 func (a *App) Navigate(p Page) {
 	if p != PageWatch {
 		a.cancelAutoNext()
+		a.playerSettingsOpen.Set(false)
+		a.cancelHUDTimer()
 	}
 	if p != PageWatch && p != PageSearch {
 		a.lastBrowsePage = p
@@ -597,9 +644,11 @@ func (a *App) Navigate(p Page) {
 	}
 	if p != PageWatch && a.page.Peek() == PageWatch {
 		a.FlushLiveProgress()
-		st := a.mpvStatus.Peek()
-		if st.HasFrame && !st.Paused {
-			a.mpv.SetPause(true)
+		if !a.pipOpen.Peek() {
+			st := a.mpvStatus.Peek()
+			if st.HasFrame && !st.Paused {
+				a.mpv.SetPause(true)
+			}
 		}
 	}
 	a.page.Set(p)
@@ -608,13 +657,17 @@ func (a *App) Navigate(p Page) {
 
 func (a *App) BackFromWatch() {
 	a.cancelAutoNext()
+	a.playerSettingsOpen.Set(false)
+	a.cancelHUDTimer()
 	if a.fullscreen.Peek() {
 		a.ExitFullscreen()
 	}
 	a.FlushLiveProgress()
-	st := a.mpvStatus.Peek()
-	if st.HasFrame && !st.Paused {
-		a.mpv.SetPause(true)
+	if !a.pipOpen.Peek() {
+		st := a.mpvStatus.Peek()
+		if st.HasFrame && !st.Paused {
+			a.mpv.SetPause(true)
+		}
 	}
 	target := a.lastBrowsePage
 	if target == PageWatch {
@@ -1335,9 +1388,29 @@ func (a *App) setStageSize(w, h float32) {
 	a.stageMu.Unlock()
 }
 
+func (a *App) setPipSize(w, h float32) {
+	if w <= 100 || h <= 60 {
+		return
+	}
+	a.stageMu.Lock()
+	a.pipW = w
+	a.pipH = h
+	a.stageMu.Unlock()
+}
+
+func (a *App) setPipActive(v bool) {
+	a.stageMu.Lock()
+	a.pipActive = v
+	a.stageMu.Unlock()
+}
+
 func (a *App) getStageSize() (float32, float32) {
 	a.stageMu.Lock()
 	defer a.stageMu.Unlock()
+	if a.pipActive && a.pipW > 100 && a.pipH > 60 {
+		// Render at least 640x360 so Retina/HiDPI PiP stays crisp.
+		return max(a.pipW*2, 640), max(a.pipH*2, 360)
+	}
 	return a.stageW, a.stageH
 }
 
@@ -1424,10 +1497,20 @@ func (a *App) applyMpvStatus(st mpv.Status) {
 		st.VideoH != prev.VideoH ||
 		st.LastError != prev.LastError ||
 		int64(st.TimePos) != int64(prev.TimePos) ||
-		int64(st.Duration) != int64(prev.Duration)
+		int64(st.Duration) != int64(prev.Duration) ||
+		int64(st.BufferedEnd) != int64(prev.BufferedEnd) ||
+		math.Abs(st.Speed-prev.Speed) > 0.01
 
 	if changed {
 		a.mpvStatus.Set(st)
+		if st.Paused && !prev.Paused && a.page.Peek() == PageWatch {
+			a.hudVisible.Set(true)
+			a.cancelHUDTimer()
+		} else if !st.Paused && prev.Paused && a.page.Peek() == PageWatch {
+			a.resetHUDTimer()
+		} else if st.HasFrame && !prev.HasFrame && !st.Paused && a.page.Peek() == PageWatch {
+			a.resetHUDTimer()
+		}
 	}
 
 	curAnime := a.currentAnime.Peek()
@@ -1819,13 +1902,26 @@ func (a *App) OpenInIINA() {
 
 func (a *App) TogglePause() {
 	if a.isCasting() {
+		wasPlaying := a.castStatus.Peek().PlayerState == "PLAYING"
 		_ = a.cast.TogglePause()
 		a.castStatus.Set(a.cast.Status())
+		if wasPlaying {
+			a.showPlayerOSD("pause", "Paused")
+		} else {
+			a.showPlayerOSD("play", "Playing")
+		}
+		a.BumpHUD()
 		return
 	}
 	st := a.mpvStatus.Peek()
 	if st.HasFrame || st.FileLoaded {
 		a.mpv.TogglePause()
+		if st.Paused {
+			a.showPlayerOSD("play", "Playing")
+		} else {
+			a.showPlayerOSD("pause", "Paused")
+		}
+		a.BumpHUD()
 	}
 }
 
@@ -1834,11 +1930,21 @@ func (a *App) SeekRel(delta float64) {
 		if a.castStatus.Peek().Duration > 0 {
 			_ = a.cast.SeekRel(delta)
 			a.castStatus.Set(a.cast.Status())
+			a.showSeekOSD(delta)
 		}
 		return
 	}
 	if a.mpvStatus.Peek().Duration > 0 {
 		a.mpv.SeekRel(delta)
+		a.showSeekOSD(delta)
+	}
+}
+
+func (a *App) showSeekOSD(delta float64) {
+	if delta < 0 {
+		a.showPlayerOSD("back", fmt.Sprintf("-%.0fs", -delta))
+	} else {
+		a.showPlayerOSD("fwd", fmt.Sprintf("+%.0fs", delta))
 	}
 }
 
@@ -1860,39 +1966,268 @@ func (a *App) SeekToRatio(ratio float32) {
 	a.mpv.SeekAbs(dur * float64(r))
 }
 
+// SeekToPercent jumps to a percentage (0..100) of the video (YouTube 0-9 shortcuts).
+func (a *App) SeekToPercent(pct int) {
+	dur := a.activeDuration()
+	if dur <= 0 {
+		return
+	}
+	r := float32(pct) / 100.0
+	a.SeekToRatio(r)
+	a.showPlayerOSD("text", FormatTime(dur*float64(r)))
+	a.BumpHUD()
+}
+
+// SetVolume sets absolute playback volume (0-100 for Cast, 0-100 for YouTube slider / up to 130 via keys).
+func (a *App) SetVolume(val float64) {
+	maxV := 100.0
+	if !a.isCasting() {
+		maxV = 130.0
+	}
+	next := max(0.0, min(val, maxV))
+	a.volume.Set(next)
+	if a.isCasting() {
+		_ = a.cast.SetVolume(next)
+		a.castStatus.Set(a.cast.Status())
+		return
+	}
+	a.mpv.SetVolume(next)
+}
+
 func (a *App) AdjustVolume(delta float64) {
 	if a.isCasting() {
 		next := max(0.0, min(a.volume.Peek()+delta, 100.0))
 		a.volume.Set(next)
 		_ = a.cast.SetVolume(next)
 		a.castStatus.Set(a.cast.Status())
+		a.showPlayerOSD("vol", fmt.Sprintf("%.0f%%", next))
 		return
 	}
 	next := max(0.0, min(a.volume.Peek()+delta, 130.0))
 	a.volume.Set(next)
 	a.mpv.SetVolume(next)
+	a.showPlayerOSD("vol", fmt.Sprintf("%.0f%%", next))
+}
+
+// SetPlaybackSpeed sets playback speed multiplier (0.25x to 2.0x).
+func (a *App) SetPlaybackSpeed(speed float64) {
+	if speed < 0.25 {
+		speed = 0.25
+	}
+	if speed > 2.0 {
+		speed = 2.0
+	}
+	// Round to nearest 0.25 for clean display.
+	speed = math.Round(speed*4) / 4
+	a.playbackSpeed.Set(speed)
+	if !a.isCasting() {
+		a.mpv.SetSpeed(speed)
+	}
+	a.showPlayerOSD("speed", formatSpeedLabel(speed))
+}
+
+// StepPlaybackSpeed adjusts playback speed by dir * 0.25x (YouTube Shift+, / Shift+.).
+func (a *App) StepPlaybackSpeed(dir int) {
+	cur := a.playbackSpeed.Peek()
+	if cur <= 0 {
+		cur = 1.0
+	}
+	a.SetPlaybackSpeed(cur + float64(dir)*0.25)
+}
+
+// FrameStep steps one frame forward or backward when paused (YouTube , / . shortcuts).
+func (a *App) FrameStep(delta int) {
+	if a.isCasting() || delta == 0 {
+		return
+	}
+	st := a.mpvStatus.Peek()
+	if !st.HasFrame && !st.FileLoaded {
+		return
+	}
+	a.mpv.FrameStep(delta)
+	if delta > 0 {
+		a.showPlayerOSD("fwd", "+1 frame")
+	} else {
+		a.showPlayerOSD("back", "-1 frame")
+	}
+}
+
+func formatSpeedLabel(speed float64) string {
+	if math.Abs(speed-1.0) < 0.01 {
+		return "Normal"
+	}
+	if math.Abs(speed-math.Round(speed)) < 0.01 {
+		return fmt.Sprintf("%.0fx", speed)
+	}
+	if math.Abs(speed*10-math.Round(speed*10)) < 0.01 {
+		return fmt.Sprintf("%.1fx", speed)
+	}
+	return fmt.Sprintf("%.2fx", speed)
 }
 
 func (a *App) ToggleMute() {
 	if a.isCasting() {
+		wasMuted := a.castStatus.Peek().Muted
 		_ = a.cast.ToggleMute()
 		a.castStatus.Set(a.cast.Status())
+		if wasMuted {
+			a.showPlayerOSD("vol", fmt.Sprintf("%.0f%%", a.volume.Peek()))
+		} else {
+			a.showPlayerOSD("mute", "Muted")
+		}
 		return
 	}
+	wasMuted := a.mpvStatus.Peek().Muted
 	a.mpv.ToggleMute()
+	if wasMuted {
+		a.showPlayerOSD("vol", fmt.Sprintf("%.0f%%", a.volume.Peek()))
+	} else {
+		a.showPlayerOSD("mute", "Muted")
+	}
 }
 
 func (a *App) ToggleSub() {
 	if a.isCasting() {
+		wasOn := a.castStatus.Peek().SubActive
 		_ = a.cast.ToggleSub()
 		a.castStatus.Set(a.cast.Status())
+		if wasOn {
+			a.showPlayerOSD("cc", "CC Off")
+		} else {
+			a.showPlayerOSD("cc", "CC On")
+		}
 		return
 	}
+	wasOn := a.mpvStatus.Peek().SubVisible
 	a.mpv.ToggleSub()
+	if wasOn {
+		a.showPlayerOSD("cc", "CC Off")
+	} else {
+		a.showPlayerOSD("cc", "CC On")
+	}
+}
+
+// TogglePlayerSettings opens or closes the YouTube-style Settings popover.
+func (a *App) TogglePlayerSettings() {
+	next := !a.playerSettingsOpen.Peek()
+	if next {
+		a.playerSettingsMenu.Set("main")
+		a.hudVisible.Set(true)
+		a.cancelHUDTimer()
+	} else {
+		a.resetHUDTimer()
+	}
+	a.playerSettingsOpen.Set(next)
+}
+
+func (a *App) showPlayerOSD(kind, text string) {
+	a.osdKind.Set(kind)
+	a.osdText.Set(text)
+	a.osdVisible.Set(true)
+	if a.osdCancel != nil {
+		a.osdCancel()
+		a.osdCancel = nil
+	}
+	if a.uiCtx == nil {
+		return
+	}
+	a.osdCancel = a.uiCtx.After(750*time.Millisecond, func() {
+		a.osdVisible.Set(false)
+		a.osdCancel = nil
+	})
 }
 
 func (a *App) ToggleDrawer() {
 	a.drawerOpen.Set(!a.drawerOpen.Peek())
+}
+
+// EnterPiP opens the floating always-on-top Picture-in-Picture mini-player window.
+func (a *App) EnterPiP() {
+	if a.pipOpen.Peek() {
+		return
+	}
+	if a.isCasting() {
+		a.toast("Picture-in-Picture is only available for local playback")
+		return
+	}
+	if a.currentAnime.Peek() == nil && !a.mpvStatus.Peek().HasFrame {
+		return
+	}
+	if a.fullscreen.Peek() {
+		a.ExitFullscreen()
+	}
+	a.playerSettingsOpen.Set(false)
+	a.drawerOpen.Set(false)
+	a.pipHovered.Set(false)
+	a.setPipActive(true)
+	a.pipOpen.Set(true)
+	a.hudVisible.Set(true)
+	a.cancelHUDTimer()
+	if a.hooks.OpenPiP != nil {
+		a.hooks.OpenPiP(a.PiPView)
+	}
+}
+
+// ExitPiP closes the floating Picture-in-Picture window. If returnToWatch is true,
+// the main window returns to Watch Mode and focuses; otherwise playback pauses if not in Watch Mode.
+func (a *App) ExitPiP(returnToWatch bool) {
+	if !a.pipOpen.Peek() {
+		return
+	}
+	a.setPipActive(false)
+	a.pipOpen.Set(false)
+	a.pipHovered.Set(false)
+	a.pipSeeking = false
+	if a.hooks.ClosePiP != nil {
+		a.hooks.ClosePiP()
+	}
+	if returnToWatch {
+		a.detailOpen.Set(false)
+		a.page.Set(PageWatch)
+		a.hudVisible.Set(true)
+		a.resetHUDTimer()
+		a.updateWindowTitle()
+		if a.hooks.FocusMain != nil {
+			a.hooks.FocusMain()
+		}
+		return
+	}
+	a.FlushLiveProgress()
+	if a.page.Peek() != PageWatch {
+		st := a.mpvStatus.Peek()
+		if st.HasFrame && !st.Paused {
+			a.mpv.SetPause(true)
+		}
+	}
+}
+
+// TogglePiP toggles floating Picture-in-Picture mode.
+func (a *App) TogglePiP() {
+	if a.pipOpen.Peek() {
+		a.ExitPiP(true)
+		return
+	}
+	a.EnterPiP()
+}
+
+// OnPiPWindowClosed handles the OS closing the PiP window externally.
+func (a *App) OnPiPWindowClosed() {
+	a.post(func() {
+		if !a.pipOpen.Peek() {
+			return
+		}
+		a.setPipActive(false)
+		a.pipOpen.Set(false)
+		a.pipHovered.Set(false)
+		a.pipSeeking = false
+		a.FlushLiveProgress()
+		if a.page.Peek() != PageWatch {
+			st := a.mpvStatus.Peek()
+			if st.HasFrame && !st.Paused {
+				a.mpv.SetPause(true)
+			}
+		}
+	})
 }
 
 func (a *App) ToggleFullscreen() {
@@ -1939,8 +2274,22 @@ func (a *App) applyFullscreenState(fs bool) {
 	}
 }
 
+func (a *App) shouldKeepHUDVisible() bool {
+	if a.seeking || a.volDragging || a.controlsHovered || a.playerSettingsOpen.Peek() || a.pipOpen.Peek() {
+		return true
+	}
+	if a.isCasting() {
+		return true
+	}
+	st := a.mpvStatus.Peek()
+	if !st.HasFrame || st.Paused || st.EOF {
+		return true
+	}
+	return false
+}
+
 func (a *App) BumpHUD() {
-	if !a.fullscreen.Peek() {
+	if a.page.Peek() != PageWatch {
 		return
 	}
 	if !a.hudVisible.Peek() {
@@ -1958,11 +2307,11 @@ func (a *App) cancelHUDTimer() {
 
 func (a *App) resetHUDTimer() {
 	a.cancelHUDTimer()
-	if a.uiCtx == nil || !a.fullscreen.Peek() {
+	if a.uiCtx == nil || a.page.Peek() != PageWatch {
 		return
 	}
 	a.hudCancel = a.uiCtx.After(3*time.Second, func() {
-		if a.fullscreen.Peek() && !a.seeking {
+		if a.page.Peek() == PageWatch && !a.shouldKeepHUDVisible() {
 			a.hudVisible.Set(false)
 		}
 	})
@@ -2266,6 +2615,10 @@ func (a *App) playStream(st miruro.PlayableStream, startSec float64) {
 func (a *App) playLocalStream(st miruro.PlayableStream, startSec float64) {
 	if err := a.mpv.LoadStream(st, startSec); err != nil {
 		a.errorText.Set(fmt.Sprintf("Failed to load stream: %v", err))
+		return
+	}
+	if spd := a.playbackSpeed.Peek(); spd > 0 && math.Abs(spd-1.0) > 0.01 {
+		a.mpv.SetSpeed(spd)
 	}
 }
 

@@ -18,21 +18,23 @@ import (
 
 // Status mirrors the live playback telemetry read from libmpv.
 type Status struct {
-	TimePos    float64
-	Duration   float64
-	Volume     float64
-	Paused     bool
-	Buffering  bool
-	EOF        bool
-	Muted      bool
-	SubVisible bool
-	VideoW     int
-	VideoH     int
-	HasFrame   bool
-	Ready      bool
-	LastError  int
-	CoreIdle   bool
-	FileLoaded bool
+	TimePos     float64
+	Duration    float64
+	BufferedEnd float64
+	Volume      float64
+	Speed       float64
+	Paused      bool
+	Buffering   bool
+	EOF         bool
+	Muted       bool
+	SubVisible  bool
+	VideoW      int
+	VideoH      int
+	HasFrame    bool
+	Ready       bool
+	LastError   int
+	CoreIdle    bool
+	FileLoaded  bool
 }
 
 // Backend abstracts the embedded mpv engine for headless UI testing.
@@ -47,6 +49,8 @@ type Backend interface {
 	SeekAbs(seconds float64)
 	SeekRel(delta float64)
 	SetVolume(vol float64)
+	SetSpeed(speed float64)
+	FrameStep(delta int)
 	ToggleMute()
 	ToggleSub()
 	PollStatus() Status
@@ -487,6 +491,36 @@ func (c *Client) SetVolume(vol float64) {
 	c.setPropertyDoubleLocked("volume", vol)
 }
 
+// SetSpeed sets playback speed multiplier in [0.25, 2.0].
+func (c *Client) SetSpeed(speed float64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.handle == 0 {
+		return
+	}
+	if speed < 0.25 {
+		speed = 0.25
+	}
+	if speed > 2.0 {
+		speed = 2.0
+	}
+	c.setPropertyDoubleLocked("speed", speed)
+}
+
+// FrameStep steps forward (delta > 0) or backward (delta < 0) by one frame.
+func (c *Client) FrameStep(delta int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.handle == 0 || delta == 0 {
+		return
+	}
+	if delta > 0 {
+		c.commandLocked("frame-step")
+	} else {
+		c.commandLocked("frame-back-step")
+	}
+}
+
 // ToggleMute toggles audio mute.
 func (c *Client) ToggleMute() {
 	c.mu.Lock()
@@ -514,6 +548,7 @@ func (c *Client) PollStatus() Status {
 	defer c.mu.Unlock()
 	st := Status{
 		Volume:     100.0,
+		Speed:      1.0,
 		SubVisible: true,
 		Ready:      c.handle != 0 && c.rctx != 0,
 		HasFrame:   c.hasFrame,
@@ -560,8 +595,14 @@ func (c *Client) PollStatus() Status {
 	if v, ok := c.getPropertyDoubleLocked("duration"); ok {
 		st.Duration = v
 	}
+	if v, ok := c.getPropertyDoubleLocked("demuxer-cache-time"); ok {
+		st.BufferedEnd = v
+	}
 	if v, ok := c.getPropertyDoubleLocked("volume"); ok {
 		st.Volume = v
+	}
+	if v, ok := c.getPropertyDoubleLocked("speed"); ok && v > 0 {
+		st.Speed = v
 	}
 	if v, ok := c.getPropertyFlagLocked("pause"); ok {
 		st.Paused = v

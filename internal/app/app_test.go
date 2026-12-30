@@ -29,6 +29,8 @@ type fakeMPV struct {
 	toggleMutes  int
 	toggleSubs   int
 	volumes      []float64
+	speeds       []float64
+	frameSteps   []int
 }
 
 func (f *fakeMPV) Init() error                       { f.status.Ready = true; return nil }
@@ -40,6 +42,8 @@ func (f *fakeMPV) SetPause(p bool)                   { f.pausedCalls = append(f.
 func (f *fakeMPV) SeekAbs(sec float64)               { f.seeksAbs = append(f.seeksAbs, sec) }
 func (f *fakeMPV) SeekRel(delta float64)             { f.seeksRel = append(f.seeksRel, delta) }
 func (f *fakeMPV) SetVolume(v float64)               { f.volumes = append(f.volumes, v) }
+func (f *fakeMPV) SetSpeed(spd float64)              { f.speeds = append(f.speeds, spd) }
+func (f *fakeMPV) FrameStep(delta int)               { f.frameSteps = append(f.frameSteps, delta) }
 func (f *fakeMPV) ToggleMute()                       { f.toggleMutes++ }
 func (f *fakeMPV) ToggleSub()                        { f.toggleSubs++ }
 func (f *fakeMPV) PollStatus() mpv.Status            { return f.status }
@@ -941,5 +945,356 @@ func TestHeadlessHamburgerMenuClearCacheAndCheckUpdates(t *testing.T) {
 	}
 	if ow := tester.OwnedWrites(); len(ow) != 0 {
 		t.Fatalf("unexpected owned writes: %v", ow)
+	}
+}
+
+func TestPlayerIconsSupportedAndYouTubeControls(t *testing.T) {
+	for i, ic := range allPlayerIcons() {
+		if ic == nil {
+			t.Fatalf("icon %d is nil", i)
+		}
+		if unsup := ic.Unsupported(); len(unsup) != 0 {
+			t.Fatalf("icon %d has unsupported SVG features: %v", i, unsup)
+		}
+	}
+
+	fm := &fakeMPV{}
+	var fsCalls []bool
+	a := newTestApp(fm, WindowHooks{
+		SetFullScreen: func(v bool) { fsCalls = append(fsCalls, v) },
+	})
+	a.page.Set(PageWatch)
+	a.currentAnime.Set(&miruro.AnimeItem{ID: "show1", Title: "Frieren: Beyond Journey's End"})
+	a.episodes.Set([]string{"1", "2", "3"})
+	a.selectedEp.Set(1)
+	a.mpvStatus.Set(mpv.Status{
+		Ready:       true,
+		FileLoaded:  true,
+		HasFrame:    true,
+		TimePos:     300,
+		Duration:    1440,
+		BufferedEnd: 720,
+		Volume:      80,
+		Speed:       1.0,
+		SubVisible:  true,
+	})
+	a.volume.Set(80)
+	a.candidates.Set([]miruro.StreamCandidate{
+		{Server: "icarus-3-1", URL: "https://ex/1.m3u8", IsHLS: true},
+		{Server: "cf01a14a6b81367489a782192488dbef61-cloudflare-3", URL: "https://ex/2.m3u8", IsHLS: true},
+		{Server: "HD-2", URL: "https://ex/3.m3u8", IsHLS: true},
+	})
+	a.variants.Set([]miruro.PlayableStream{
+		{Label: "1080p", Height: 1080, Server: "Kiwi", URL: "https://ex/1080.m3u8", IsHLS: true},
+		{Label: "720p", Height: 720, Server: "Kiwi", URL: "https://ex/720.m3u8", IsHLS: true},
+	})
+
+	tester := ui.NewTester(a.View, DefaultWinW, DefaultWinH)
+	defer tester.Close()
+
+	// YouTube keyboard shortcuts: K pause, J/L ±10s, Left/Right ±5s, Up/Down ±5% vol, 5 -> 50%, C subs, T drawer, Shift+> speed, . frame step.
+	tester.Key(0, ui.KeyK)
+	tester.Key(0, ui.KeyJ)
+	tester.Key(0, ui.KeyL)
+	tester.Key(0, ui.KeyLeft)
+	tester.Key(0, ui.KeyRight)
+	tester.Key(0, ui.KeyUp)
+	tester.Key(0, ui.KeyDown)
+	tester.Key(0, ui.Key5)
+	tester.Key(0, ui.KeyC)
+	tester.Key(0, ui.KeyT)
+	tester.Key(ui.Shift, ui.KeyPeriod)
+	tester.Key(0, ui.KeyPeriod)
+
+	if fm.togglePauses != 1 {
+		t.Fatalf("KeyK togglePauses = %d, want 1", fm.togglePauses)
+	}
+	wantRel := []float64{-10, 10, -5, 5}
+	if len(fm.seeksRel) != len(wantRel) {
+		t.Fatalf("seeksRel = %v, want %v", fm.seeksRel, wantRel)
+	}
+	for i, w := range wantRel {
+		if fm.seeksRel[i] != w {
+			t.Fatalf("seeksRel[%d] = %v, want %v", i, fm.seeksRel[i], w)
+		}
+	}
+	if len(fm.volumes) != 2 || fm.volumes[0] != 85 || fm.volumes[1] != 80 {
+		t.Fatalf("KeyUp/KeyDown volumes = %v, want [85 80]", fm.volumes)
+	}
+	if len(fm.seeksAbs) != 1 || math.Abs(fm.seeksAbs[0]-720.0) > 1.0 {
+		t.Fatalf("Key5 seek = %v, want [720]", fm.seeksAbs)
+	}
+	if fm.toggleSubs != 1 {
+		t.Fatalf("KeyC toggleSubs = %d, want 1", fm.toggleSubs)
+	}
+	if !a.drawerOpen.Peek() {
+		t.Fatalf("KeyT did not open episodes drawer")
+	}
+	if len(fm.speeds) != 1 || fm.speeds[0] != 1.25 {
+		t.Fatalf("Shift+. speeds = %v, want [1.25]", fm.speeds)
+	}
+	if len(fm.frameSteps) != 1 || fm.frameSteps[0] != 1 {
+		t.Fatalf("Period frameSteps = %v, want [1]", fm.frameSteps)
+	}
+
+	// Open YouTube Settings popover -> Playback speed -> pick 1.5x.
+	if err := tester.Click("Settings"); err != nil {
+		t.Fatalf("click Settings: %v", err)
+	}
+	if !a.playerSettingsOpen.Peek() || !tester.HasText("Playback speed") || !tester.HasText("Quality") {
+		t.Fatalf("expected Settings popover with Playback speed & Quality, open=%v texts=%v", a.playerSettingsOpen.Peek(), tester.Texts())
+	}
+	if err := tester.Click("Playback speed"); err != nil {
+		t.Fatalf("click Playback speed: %v", err)
+	}
+	if err := tester.Click("1.5x"); err != nil {
+		t.Fatalf("click 1.5x: %v", err)
+	}
+	if a.playerSettingsOpen.Peek() || a.playbackSpeed.Peek() != 1.5 || fm.speeds[len(fm.speeds)-1] != 1.5 {
+		t.Fatalf("expected speed 1.5x and menu closed: open=%v speed=%v speeds=%v", a.playerSettingsOpen.Peek(), a.playbackSpeed.Peek(), fm.speeds)
+	}
+
+	// Open YouTube Settings popover -> Quality -> pick 720p.
+	if err := tester.Click("Settings"); err != nil {
+		t.Fatalf("re-open Settings: %v", err)
+	}
+	if err := tester.Click("Quality"); err != nil {
+		t.Fatalf("click Quality: %v", err)
+	}
+	if err := tester.Click("720p"); err != nil {
+		t.Fatalf("click 720p: %v", err)
+	}
+	if a.activeVariant.Peek() != 1 {
+		t.Fatalf("expected variant switched to 1 (720p), got %d", a.activeVariant.Peek())
+	}
+
+	// Open YouTube Settings popover -> Server -> long unbroken server name stays inside popover width.
+	if err := tester.Click("Settings"); err != nil {
+		t.Fatalf("re-open Settings for Server: %v", err)
+	}
+	if err := tester.Click("Server"); err != nil {
+		t.Fatalf("click Server: %v", err)
+	}
+	longSrv := "cf01a14a6b81367489a782192488dbef61-cloudflare-3"
+	if lbox, ok := tester.Find(longSrv); !ok || lbox.W > 260 {
+		t.Fatalf("expected long server row within 260px popover, ok=%v box=%+v", ok, lbox)
+	}
+	// Close settings popover via Escape before continuing.
+	tester.Key(0, ui.KeyEscape)
+	if a.playerSettingsOpen.Peek() {
+		t.Fatalf("expected Escape to close Settings popover")
+	}
+
+	// Inline YouTube volume slider click sets volume cleanly (~50%).
+	vbox, ok := tester.Find("Volume slider")
+	if !ok || vbox.W < 20 {
+		t.Fatalf("could not find Volume slider: ok=%v box=%+v", ok, vbox)
+	}
+	tester.PressButton(ui.Point{X: vbox.X + vbox.W*0.5, Y: vbox.Y + vbox.H*0.5}, 0, 1)
+	tester.ReleaseButton(ui.Point{X: vbox.X + vbox.W*0.5, Y: vbox.Y + vbox.H*0.5}, 0)
+	if math.Abs(a.volume.Peek()-50) > 5 {
+		t.Fatalf("expected volume ~50 after clicking middle of slider, got %v", a.volume.Peek())
+	}
+
+	// Double-click on Video stage toggles fullscreen and restores pause state.
+	sbox, ok := tester.Find("Video stage")
+	if !ok {
+		t.Fatalf("could not find Video stage")
+	}
+	beforePauses := fm.togglePauses
+	mid := ui.Point{X: sbox.X + sbox.W*0.5, Y: sbox.Y + sbox.H*0.5}
+	tester.PressButton(mid, 0, 1)
+	tester.ReleaseButton(mid, 0)
+	tester.PressButton(mid, 0, 2)
+	tester.ReleaseButton(mid, 0)
+	if !a.fullscreen.Peek() || len(fsCalls) != 1 || !fsCalls[0] {
+		t.Fatalf("double-click did not enter fullscreen: fs=%v calls=%v", a.fullscreen.Peek(), fsCalls)
+	}
+	if fm.togglePauses != beforePauses+2 {
+		t.Fatalf("expected double-click to undo click-1 pause toggle (+2 total), got delta=%d", fm.togglePauses-beforePauses)
+	}
+
+	// Ensure clean render & zero reactivity issues.
+	if img := tester.Image(); img == nil || img.Bounds().Dx() != DefaultWinW {
+		t.Fatalf("failed to rasterize player view")
+	}
+	if u := tester.Untracked(); len(u) != 0 {
+		t.Fatalf("unexpected untracked signal reads: %v", u)
+	}
+	if ow := tester.OwnedWrites(); len(ow) != 0 {
+		t.Fatalf("unexpected owned writes: %v", ow)
+	}
+}
+
+func TestHeadlessPictureInPictureLifecycleAndControls(t *testing.T) {
+	fm := &fakeMPV{}
+	var pipOpens, pipCloses, mainFocuses int
+	var pipViewFn func()
+
+	a := newTestApp(fm, WindowHooks{
+		OpenPiP: func(v func()) {
+			pipOpens++
+			pipViewFn = v
+		},
+		ClosePiP: func() {
+			pipCloses++
+		},
+		FocusMain: func() {
+			mainFocuses++
+		},
+	})
+	a.page.Set(PageWatch)
+	a.currentAnime.Set(&miruro.AnimeItem{ID: "show1", Title: "Frieren: Beyond Journey's End"})
+	a.episodes.Set([]string{"1", "2", "3"})
+	a.selectedEp.Set(1)
+	a.mpvStatus.Set(mpv.Status{
+		Ready:      true,
+		FileLoaded: true,
+		HasFrame:   true,
+		TimePos:    400,
+		Duration:   1440,
+		Volume:     80,
+		SubVisible: true,
+	})
+
+	mainTester := ui.NewTester(a.View, DefaultWinW, DefaultWinH)
+	defer mainTester.Close()
+
+	// Click Picture-in-Picture button in YouTube bottom bar.
+	if err := mainTester.Click("Picture-in-Picture"); err != nil {
+		t.Fatalf("click Picture-in-Picture: %v", err)
+	}
+	if !a.pipOpen.Peek() || pipOpens != 1 || pipViewFn == nil {
+		t.Fatalf("expected PiP opened: open=%v opens=%d", a.pipOpen.Peek(), pipOpens)
+	}
+	if !mainTester.HasText("Playing in Picture-in-Picture") {
+		t.Fatalf("expected main stage placeholder while PiP active, texts: %v", mainTester.Texts())
+	}
+
+	// Navigating Back to browse while PiP is open MUST NOT pause playback.
+	if err := mainTester.Click("Back to browse"); err != nil {
+		t.Fatalf("click Back to browse: %v", err)
+	}
+	if a.page.Peek() != PageHome || len(fm.pausedCalls) != 0 {
+		t.Fatalf("expected PageHome without pausing playback while PiP open: page=%v pausedCalls=%v", a.page.Peek(), fm.pausedCalls)
+	}
+
+	// Mount the floating PiP window view in a separate Tester and exercise controls.
+	pipTester := ui.NewTester(pipViewFn, DefaultPiPW, DefaultPiPH)
+	defer pipTester.Close()
+
+	a.pipHovered.Set(true)
+	pipTester.Frame()
+
+	if err := pipTester.Click("Rewind 10s"); err != nil {
+		t.Fatalf("click Rewind 10s: %v", err)
+	}
+	if err := pipTester.Click("Forward 10s"); err != nil {
+		t.Fatalf("click Forward 10s: %v", err)
+	}
+	if err := pipTester.Click("PiP Play or Pause"); err != nil {
+		t.Fatalf("click PiP Play or Pause: %v", err)
+	}
+	if len(fm.seeksRel) != 2 || fm.seeksRel[0] != -10 || fm.seeksRel[1] != 10 || fm.togglePauses != 1 {
+		t.Fatalf("PiP transport controls failed: seeksRel=%v togglePauses=%d", fm.seeksRel, fm.togglePauses)
+	}
+
+	// PiP scrubber seeks on click/drag, never on plain hover.
+	if pbox, ok := pipTester.Find("PiP seek timeline"); ok {
+		cy := pbox.Y + pbox.H*0.5
+		pipTester.MoveTo(ui.Point{X: pbox.X + pbox.W*0.5, Y: cy})
+		if len(fm.seeksAbs) != 0 {
+			t.Fatalf("plain hover on PiP seekbar triggered seek: %v", fm.seeksAbs)
+		}
+		pipTester.PressButton(ui.Point{X: pbox.X + pbox.W*0.5, Y: cy}, 0, 1)
+		pipTester.ReleaseButton(ui.Point{X: pbox.X + pbox.W*0.5, Y: cy}, 0)
+		if len(fm.seeksAbs) != 1 || math.Abs(fm.seeksAbs[0]-720.0) > 25.0 {
+			t.Fatalf("PiP seekbar click failed: %v", fm.seeksAbs)
+		}
+	} else {
+		t.Fatalf("could not find PiP seek timeline")
+	}
+
+	if img := pipTester.Image(); img == nil || img.Bounds().Dx() != DefaultPiPW {
+		t.Fatalf("failed to rasterize PiP view")
+	}
+
+	// Click Return to Player -> closes PiP, returns main window to PageWatch, and focuses main window.
+	if err := pipTester.Click("Return to Player"); err != nil {
+		t.Fatalf("click Return to Player: %v", err)
+	}
+	if a.pipOpen.Peek() || pipCloses != 1 || a.page.Peek() != PageWatch || mainFocuses != 1 {
+		t.Fatalf("Return to Player failed: open=%v closes=%d page=%v focuses=%d", a.pipOpen.Peek(), pipCloses, a.page.Peek(), mainFocuses)
+	}
+
+	// Closing PiP via × while on Home pauses playback cleanly.
+	a.EnterPiP()
+	a.Navigate(PageHome)
+	a.ExitPiP(false)
+	if len(fm.pausedCalls) == 0 || !fm.pausedCalls[len(fm.pausedCalls)-1] {
+		t.Fatalf("closing PiP while away from PageWatch should pause playback: %v", fm.pausedCalls)
+	}
+
+	if u := mainTester.Untracked(); len(u) != 0 {
+		t.Fatalf("mainTester untracked signal reads: %v", u)
+	}
+	if u := pipTester.Untracked(); len(u) != 0 {
+		t.Fatalf("pipTester untracked signal reads: %v", u)
+	}
+	if ow := pipTester.OwnedWrites(); len(ow) != 0 {
+		t.Fatalf("pipTester owned writes: %v", ow)
+	}
+}
+
+func TestPiPResizeBoundsAndInteractiveCornerDrag(t *testing.T) {
+	// Dragging top-left corner outward (-160, -90) anchors bottom-right (1000+480=1480, 600+270=870) and grows to 640x360.
+	nx, ny, nw, nh := ComputePiPResizeBounds(1000, 600, 480, 270, -160, -90, PiPEdgeNW)
+	if nw != 640 || nh != 360 || nx+nw != 1480 || ny+nh != 870 {
+		t.Fatalf("NW resize = (%d,%d %dx%d), want (840,510 640x360)", nx, ny, nw, nh)
+	}
+
+	// Dragging bottom-right corner inward past min clamps cleanly to PiPMinW x 158, anchoring top-left.
+	nx, ny, nw, nh = ComputePiPResizeBounds(100, 100, 480, 270, -400, -300, PiPEdgeSE)
+	if nx != 100 || ny != 100 || nw != PiPMinW || nh != pipHeightForWidth(PiPMinW) {
+		t.Fatalf("SE clamp = (%d,%d %dx%d), want (100,100 %dx%d)", nx, ny, nw, nh, PiPMinW, pipHeightForWidth(PiPMinW))
+	}
+
+	// Interactive drag on top-left corner handle & +/- keyboard shortcuts inside PiPView.
+	fm := &fakeMPV{}
+	box := [4]int{900, 500, DefaultPiPW, DefaultPiPH}
+	cur := [2]int{902, 502}
+	a := newTestApp(fm, WindowHooks{
+		GetPiPBounds: func() (int, int, int, int) { return box[0], box[1], box[2], box[3] },
+		SetPiPBounds: func(x, y, w, h int) { box = [4]int{x, y, w, h} },
+		CursorScreenPos: func() (int, int) { return cur[0], cur[1] },
+	})
+	a.currentAnime.Set(&miruro.AnimeItem{ID: "show1", Title: "Frieren"})
+	a.mpvStatus.Set(mpv.Status{Ready: true, FileLoaded: true, HasFrame: true, TimePos: 100, Duration: 1440})
+
+	pipTester := ui.NewTester(a.PiPView, DefaultPiPW, DefaultPiPH)
+	defer pipTester.Close()
+
+	nwBox, ok := pipTester.Find("Resize PiP top-left")
+	if !ok {
+		t.Fatalf("could not find Resize PiP top-left handle")
+	}
+	pt := ui.Point{X: nwBox.X + nwBox.W*0.5, Y: nwBox.Y + nwBox.H*0.5}
+	pipTester.PressButton(pt, 0, 1)
+	cur = [2]int{742, 412} // dragged (-160, -90) in screen coords
+	pipTester.MoveTo(pt)
+	pipTester.ReleaseButton(pt, 0)
+
+	if box[2] != 640 || box[3] != 360 || box[0]+box[2] != 900+DefaultPiPW || box[1]+box[3] != 500+DefaultPiPH {
+		t.Fatalf("interactive NW drag produced box %v, want 640x360 anchored bottom-right", box)
+	}
+
+	// '+' grows by 80px, '-' shrinks by 80px.
+	pipTester.Key(0, ui.KeyEqual)
+	if box[2] != 720 || box[3] != 405 {
+		t.Fatalf("KeyEqual resize = %dx%d, want 720x405", box[2], box[3])
+	}
+	pipTester.Key(0, ui.KeyMinus)
+	if box[2] != 640 || box[3] != 360 {
+		t.Fatalf("KeyMinus resize = %dx%d, want 640x360", box[2], box[3])
 	}
 }

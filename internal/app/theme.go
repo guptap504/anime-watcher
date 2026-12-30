@@ -33,6 +33,8 @@ var (
 	colDanger     = s.RGB(239, 68, 68)
 	colDangerPill = s.RGBA(127, 29, 29, 0.80)
 	colHudBg      = s.RGBA(10, 11, 15, 0.86)
+	colYTRed      = s.RGB(255, 0, 51)
+	colYTMenuBg   = s.RGBA(20, 20, 24, 0.94)
 	colGlassBg    = s.RGBA(255, 255, 255, 0.14)
 	colGlassHov   = s.RGBA(255, 255, 255, 0.24)
 	colWhite      = s.RGB(255, 255, 255)
@@ -127,6 +129,22 @@ var (
 			{Color: s.RGBA(0, 0, 0, 0.0), At: 0.0},
 			{Color: s.RGBA(0, 0, 0, 0.35), At: 0.55},
 			{Color: s.RGBA(10, 11, 15, 0.95), At: 1.0},
+		},
+	}
+	ytTopScrimGrad = ui.LinearGradient{
+		Angle: 180,
+		Stops: []ui.GradientStop{
+			{Color: s.RGBA(0, 0, 0, 0.80), At: 0.0},
+			{Color: s.RGBA(0, 0, 0, 0.36), At: 0.55},
+			{Color: s.RGBA(0, 0, 0, 0.0), At: 1.0},
+		},
+	}
+	ytBottomScrimGrad = ui.LinearGradient{
+		Angle: 180,
+		Stops: []ui.GradientStop{
+			{Color: s.RGBA(0, 0, 0, 0.0), At: 0.0},
+			{Color: s.RGBA(0, 0, 0, 0.38), At: 0.38},
+			{Color: s.RGBA(0, 0, 0, 0.88), At: 1.0},
 		},
 	}
 )
