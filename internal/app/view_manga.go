@@ -376,7 +376,7 @@ func (a *App) viewMangaSearchPage() {
 									ui.For(a.mangaResults, func(m mangadex.Manga) string { return m.ID }, func(m mangadex.Manga) {
 										badge := ""
 										badgeCol := colAccent
-										if h, ok := mangastore.FindHistory(a.mangaHistory.Get(), m.ID); ok && h.Chapter != "" {
+										if h, ok := mangastore.FindHistory(a.mangaHistory.Peek(), m.ID); ok && h.Chapter != "" {
 											badge = "RESUME CH " + h.Chapter
 										}
 										a.viewMangaPosterCard(m, badge, badgeCol)

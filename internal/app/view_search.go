@@ -75,7 +75,7 @@ func (a *App) viewSearchPage() {
 									ui.For(a.results, func(it miruro.AnimeItem) string { return it.ID }, func(item miruro.AnimeItem) {
 										badge := ""
 										badgeCol := colAccent
-										if h, ok := history.FindByShow(a.historyEntries.Get(), item.ID, item.AnilistID); ok && h.Episode != "" {
+										if h, ok := history.FindByShow(a.historyEntries.Peek(), item.ID, item.AnilistID); ok && h.Episode != "" {
 											badge = "RESUME EP " + h.Episode
 										}
 										a.viewPosterCard(item, badge, badgeCol)

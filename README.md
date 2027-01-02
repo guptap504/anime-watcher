@@ -38,6 +38,6 @@ go test -count=1 ./...
 ./scripts/install-app.sh
 
 # Build cross-platform release artifacts locally with MyGo CLI
-go install github.com/egoist/mygo/cmd/mygo@v1.0.0-beta.15
+go install github.com/egoist/mygo/cmd/mygo@v1.0.0-beta.20
 mygo build -platform darwin/arm64,linux/amd64,windows/amd64
 ```

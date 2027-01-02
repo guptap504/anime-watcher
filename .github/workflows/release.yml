@@ -43,10 +43,11 @@ jobs:
           go-version-file: go.mod
 
       - name: Install MyGo CLI
-        run: go install github.com/egoist/mygo/cmd/mygo@v1.0.0-beta.15
+        run: go install github.com/egoist/mygo/cmd/mygo@v1.0.0-beta.20
 
       - name: Build macOS (.app, .dmg, and signed updates)
         env:
+          GOFLAGS: -tags=mygo_nowebview
           MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
         run: |
           "$(go env GOPATH)/bin/mygo" build \
@@ -87,7 +88,7 @@ jobs:
           go-version-file: go.mod
 
       - name: Install MyGo CLI
-        run: go install github.com/egoist/mygo/cmd/mygo@v1.0.0-beta.15
+        run: go install github.com/egoist/mygo/cmd/mygo@v1.0.0-beta.20
 
       - name: Bundle libmpv-2.dll (best-effort)
         shell: pwsh
@@ -110,6 +111,7 @@ jobs:
       - name: Build Windows Installer (.exe) and signed updates
         shell: pwsh
         env:
+          GOFLAGS: -tags=mygo_nowebview
           MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
         run: |
           $gopath = go env GOPATH
@@ -143,10 +145,11 @@ jobs:
           go-version-file: go.mod
 
       - name: Install MyGo CLI
-        run: go install github.com/egoist/mygo/cmd/mygo@v1.0.0-beta.15
+        run: go install github.com/egoist/mygo/cmd/mygo@v1.0.0-beta.20
 
       - name: Build Linux (.AppImage, .tar.gz, and signed updates)
         env:
+          GOFLAGS: -tags=mygo_nowebview
           MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
         run: |
           "$(go env GOPATH)/bin/mygo" build \

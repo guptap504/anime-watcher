@@ -137,9 +137,12 @@ func (a *App) viewDetailDialog() {
 					ui.Column().Style(s.Width(s.Fill), s.Padding(20, 24, 24, 24), s.Gap(18)).Children(func() {
 						// Next Airing Callout Banner
 						if it.NextAiringAt > 0 {
-							now := time.Unix(a.clockTick.Get(), 0)
-							cd := subs.FormatCountdown(it.NextAiringAt, now)
-							if cd != "" && cd != "Aired" {
+							nextAt := it.NextAiringAt
+							nextEp := it.NextAiringEp
+							ui.Show(func() bool {
+								cd := subs.FormatCountdown(nextAt, time.Unix(a.clockTick.Get(), 0))
+								return cd != "" && cd != "Aired"
+							}, func() {
 								ui.Row().
 									Style(
 										s.Width(s.Fill), s.Padding(10, 14), s.Radius(8),
@@ -147,11 +150,13 @@ func (a *App) viewDetailDialog() {
 										s.Align(s.Center), s.Gap(10),
 									).
 									Children(func() {
-										ui.Text(fmt.Sprintf("Upcoming: Episode %d airs in %s (%s)",
-											it.NextAiringEp, cd, subs.FormatAirDayTime(it.NextAiringAt))).
-											Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(colWhite))
+										ui.Text(func() string {
+											cd := subs.FormatCountdown(nextAt, time.Unix(a.clockTick.Get(), 0))
+											return fmt.Sprintf("Upcoming: Episode %d airs in %s (%s)",
+												nextEp, cd, subs.FormatAirDayTime(nextAt))
+										}).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(colWhite))
 									})
-							}
+							})
 						}
 
 						// Genres + Synopsis
@@ -175,25 +180,27 @@ func (a *App) viewDetailDialog() {
 							ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
 								ui.Text("Related Seasons").Style(stHeading)
 								ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(8)).Children(func() {
-									for _, rel := range a.detailRelations.Get() {
-										r := rel
-										relLbl := strings.ReplaceAll(strings.Title(strings.ToLower(r.RelationType)), "_", " ")
-										ui.Row().
-											Label("Open "+r.Title).
-											Style(
-												s.Background(colCardBg), s.Radius(8), s.Padding(8, 10),
-												s.BorderWidth(1), s.BorderColor(colBorder), s.Gap(8), s.Align(s.Center),
-												s.Cursor(s.CursorPointer), s.Hover(s.Background(colCardHover)),
-											).
-											OnClick(func() { a.OpenRelatedSeason(r) }).
-											Children(func() {
-												a.viewPoster(r.CoverURL, r.Title, 34, 48, 4)
-												ui.Column().Style(s.Gap(2)).Children(func() {
-													ui.Text(relLbl).Style(stAccentLbl)
-													ui.Text(truncateText(r.Title, 28)).Style(stSmall)
+									ui.Dynamic(func() {
+										for _, rel := range a.detailRelations.Get() {
+											r := rel
+											relLbl := strings.ReplaceAll(strings.Title(strings.ToLower(r.RelationType)), "_", " ")
+											ui.Row().
+												Label("Open "+r.Title).
+												Style(
+													s.Background(colCardBg), s.Radius(8), s.Padding(8, 10),
+													s.BorderWidth(1), s.BorderColor(colBorder), s.Gap(8), s.Align(s.Center),
+													s.Cursor(s.CursorPointer), s.Hover(s.Background(colCardHover)),
+												).
+												OnClick(func() { a.OpenRelatedSeason(r) }).
+												Children(func() {
+													a.viewPoster(r.CoverURL, r.Title, 34, 48, 4)
+													ui.Column().Style(s.Gap(2)).Children(func() {
+														ui.Text(relLbl).Style(stAccentLbl)
+														ui.Text(truncateText(r.Title, 28)).Style(stSmall)
+													})
 												})
-											})
-									}
+										}
+									})
 								})
 							})
 						})

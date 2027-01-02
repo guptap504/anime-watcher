@@ -53,7 +53,7 @@ fi
 
 if [ -n "$MYGO_BIN" ]; then
     echo "Building $APP_NAME with MyGo CLI (darwin/$GOARCH)..."
-    (cd "$ROOT" && "$MYGO_BIN" build -platform "darwin/$GOARCH" -skip-dmg)
+    (cd "$ROOT" && GOFLAGS="-tags=mygo_nowebview" "$MYGO_BIN" build -platform "darwin/$GOARCH" -skip-dmg)
     BUILT_APP="$ROOT/dist/darwin-$GOARCH/${APP_NAME}.app"
     BUILT_BIN="$BUILT_APP/Contents/MacOS/${APP_NAME}"
     install -m 755 "$BUILT_BIN" "$ROOT/aniwatch"
@@ -97,9 +97,9 @@ else
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.1.2</string>
+    <string>1.1.3</string>
     <key>CFBundleVersion</key>
-    <string>1.1.2</string>
+    <string>1.1.3</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.video</string>
     <key>LSMinimumSystemVersion</key>
